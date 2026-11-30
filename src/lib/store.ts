@@ -19,12 +19,20 @@ export const KEYS = {
 
 export type ThemeName = 'light' | 'dark' | 'mono' | 'cream'
 
+/** Built-in model services. `custom` keeps a user-supplied base URL. */
+export type ProviderId = 'opencode-go' | 'gemini' | 'custom'
+
 export interface Settings {
   theme: ThemeName
   /** Explicit dark-mode toggle for the `system` default. */
   defaultModel: string
+  provider: ProviderId
   apiBaseUrl: string
   apiKey: string
+  /** Last custom base URL, kept while the built-in services are selected. */
+  customBaseUrl: string
+  /** One saved key per provider so switching services does not lose the other. */
+  providerKeys: Partial<Record<ProviderId, string>>
   /** Chat typography, kept because it is stored per device. */
   fontSize: number
   lineHeight: number
@@ -38,8 +46,11 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'light',
   defaultModel: 'deepseek-v4-pro',
+  provider: 'opencode-go',
   apiBaseUrl: '',
   apiKey: '',
+  customBaseUrl: '',
+  providerKeys: {},
   fontSize: 16,
   lineHeight: 1.65,
   paragraphSpacing: 16,
@@ -134,9 +145,17 @@ export function newId(): string {
 
 export function loadSettings(): Settings {
   const stored = readJson<Partial<Settings>>(KEYS.settings, {})
+  // Older records have no `provider`: a filled custom URL means they were on a
+  // self-hosted endpoint, otherwise the built-in Go default.
+  const provider: ProviderId = stored.provider === 'gemini' || stored.provider === 'custom' || stored.provider === 'opencode-go'
+    ? stored.provider
+    : stored.apiBaseUrl?.trim() ? 'custom' : 'opencode-go'
   return {
     ...DEFAULT_SETTINGS,
     ...stored,
+    provider,
+    customBaseUrl: stored.customBaseUrl ?? (provider === 'custom' ? stored.apiBaseUrl ?? '' : ''),
+    providerKeys: { ...(stored.providerKeys ?? {}) },
     outputTokenLimit: stored.outputTokenLimit ?? DEFAULT_SETTINGS.outputTokenLimit,
   }
 }

@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { build } from 'esbuild'
 import { readFile } from 'node:fs/promises'
 import worker from '../worker/index.mjs'
-import { providerReasoningParams } from '../worker/provider.mjs'
+import { geminiApiRoot, geminiThinkingConfig, providerReasoningParams } from '../worker/provider.mjs'
 import { continuationWriter } from '../src/lib/continuation.ts'
 import { retryModel } from '../client/retry-model.js'
 
@@ -298,4 +298,88 @@ test('heartbeat comments do not extend the content idle timeout forever', async 
 test('deployment enables real incoming Request.signal cancellation', async () => {
   const config = await readFile('wrangler.example.jsonc', 'utf8')
   assert.match(config, /"enable_request_signal"/)
+})
+
+test('Gemini native requests use generateContent, a key header and thought parts', async t => {
+  const login = await loginHeaders()
+  const headers = { ...login, 'X-Api-Base': 'https://generativelanguage.googleapis.com/v1beta', 'X-Api-Key': 'AIza-test' }
+  let call
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    call = { url, headers: options.headers, body: JSON.parse(options.body) }
+    return new Response(chunks([
+      frame({ candidates: [{ content: { parts: [{ text: '先想一想', thought: true }] } }] }),
+      frame({
+        candidates: [{ content: { parts: [{ text: '你好' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 3, totalTokenCount: 15 },
+      }),
+    ].join('')))
+  })
+  const response = await send(headers, {
+    model: 'gemini-2.5-flash', system: '你是 Lumen', max_tokens: 4096, reasoning_effort: 'medium',
+    messages: [
+      { role: 'user', content: '第一问' },
+      { role: 'assistant', content: '第一答' },
+      { role: 'user', content: '第二问' },
+    ],
+  })
+  const body = await response.text()
+  assert.equal(response.status, 200)
+  assert.equal(call.url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse')
+  assert.equal(call.headers['x-goog-api-key'], 'AIza-test')
+  assert.equal(call.headers.Authorization, undefined)
+  assert.deepEqual(call.body.contents.map(item => item.role), ['user', 'model', 'user'])
+  assert.deepEqual(call.body.systemInstruction, { parts: [{ text: '你是 Lumen' }] })
+  assert.equal(call.body.generationConfig.maxOutputTokens, 4096)
+  assert.deepEqual(call.body.generationConfig.thinkingConfig, { includeThoughts: true, thinkingBudget: 4096 })
+  assert.match(body, /"type":"reasoning","text":"先想一想"/)
+  assert.match(body, /"type":"text","text":"你好"/)
+  assert.match(body, /"type":"usage","input":12,"output":3,"total":15/)
+  assert.doesNotMatch(body, /"type":"error"/)
+})
+
+test('Gemini model catalog is reshaped for the picker', async t => {
+  const login = await loginHeaders()
+  const headers = { ...login, 'X-Api-Base': 'https://generativelanguage.googleapis.com/v1beta', 'X-Api-Key': 'AIza-test' }
+  let call
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    call = { url, headers: options.headers }
+    return Response.json({ models: [
+      { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', inputTokenLimit: 1048576,
+        outputTokenLimit: 65536, thinking: true, supportedGenerationMethods: ['generateContent', 'countTokens'] },
+      { name: 'models/gemini-embedding-001', supportedGenerationMethods: ['embedContent'] },
+    ] })
+  })
+  const response = await worker.fetch(new Request('https://test.local/api/models', { headers }), env)
+  const data = await response.json()
+  assert.equal(call.url, 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000')
+  assert.equal(call.headers['x-goog-api-key'], 'AIza-test')
+  assert.equal(data.data.length, 1)
+  assert.equal(data.data[0].id, 'gemini-2.5-pro')
+  assert.equal(data.data[0].name, 'Gemini 2.5 Pro')
+  assert.equal(data.data[0].context_length, 1048576)
+  assert.equal(data.data[0].max_output_tokens, 65536)
+  assert.deepEqual(data.data[0].capabilities.reasoning.effort, ['low', 'medium', 'high'])
+})
+
+test('Gemini rejects a bad key and requires a client key', async t => {
+  const login = await loginHeaders()
+  const base = 'https://generativelanguage.googleapis.com/v1beta'
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    error: { code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT' },
+  }, { status: 400 }))
+  const body = await (await send({ ...login, 'X-Api-Base': base, 'X-Api-Key': 'AIza-bad' }, question)).text()
+  assert.match(body, /"code":"provider_auth"/)
+  const noKey = await send({ ...login, 'X-Api-Base': base }, question)
+  assert.equal(noKey.status, 400)
+  assert.match((await noKey.json()).error, /API Key/)
+})
+
+test('Gemini thinking budgets stay inside the documented range', () => {
+  assert.deepEqual(providerReasoningParams('/gemini', 'high', 4096), {})
+  assert.deepEqual(geminiThinkingConfig('none', 'gemini-2.5-flash'), { thinkingConfig: { thinkingBudget: 0 } })
+  assert.deepEqual(geminiThinkingConfig('none', 'gemini-2.5-pro'), {})
+  assert.deepEqual(geminiThinkingConfig('high', 'gemini-2.5-pro'), { thinkingConfig: { includeThoughts: true, thinkingBudget: 8192 } })
+  assert.equal(geminiApiRoot('https://generativelanguage.googleapis.com'), 'https://generativelanguage.googleapis.com/v1beta')
+  assert.equal(geminiApiRoot('https://generativelanguage.googleapis.com/v1'), 'https://generativelanguage.googleapis.com/v1')
+  assert.equal(geminiApiRoot('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash'), 'https://generativelanguage.googleapis.com/v1beta')
 })

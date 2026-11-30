@@ -1,6 +1,6 @@
 import { handleEpub } from './epub.mjs';
 import { createParser } from 'eventsource-parser';
-import { goBaseUrl, isOpenCodeGo, providerRoute, providerReasoningParams, providerChatUrl, providerModelsUrl, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
+import { goBaseUrl, isOpenCodeGo, isGeminiNative, geminiParts, geminiThinkingConfig, normalizeGeminiModels, providerAuthHeaders, providerRoute, providerReasoningParams, providerChatUrl, providerModelsUrl, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
 
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
@@ -168,7 +168,9 @@ function providerFailure(data, status, retryAfter) {
   const detail = data?.response?.error ?? data?.error ?? data;
   const message = typeof detail === "string" ? detail : detail?.message;
   const code = detail?.code ?? detail?.type ?? data?.response?.incomplete_details?.reason;
-  if (status === 401 || status === 403) {
+  const statusText = String(detail?.status ?? "");
+  if (status === 401 || status === 403 || /API_KEY_INVALID|UNAUTHENTICATED|PERMISSION_DENIED/i.test(statusText)
+    || (status === 400 && /api[_ ]?key/i.test(message ?? ""))) {
     return new ChatFailure("模型服务拒绝了请求，请检查 API Key 或模型权限。", "provider_auth");
   }
   if (/insufficient_quota|quota_exceeded|usage_limit_reached/i.test(code ?? "")) {
@@ -180,7 +182,7 @@ function providerFailure(data, status, retryAfter) {
     return new ChatFailure("模型服务请求过多，请稍等片刻。", "rate_limit", 429,
       Number.isFinite(ms) ? Math.max(0, ms) : undefined);
   }
-  if (status === 413 || /context[_ ](?:length|window)|input[_ ]too[_ ]large|too many input tokens/i.test((code ?? "") + " " + (message ?? ""))) {
+  if (status === 413 || /context[_ ](?:length|window)|input[_ ]too[_ ]large|too many input tokens|exceeds the maximum|input token count/i.test((code ?? "") + " " + (message ?? ""))) {
     return new ChatFailure("这次输入超过了模型可处理的上下文。", "context_limit", 413);
   }
   if (status === 408 || status === 504 || /timeout/i.test(code ?? "")) {
@@ -284,16 +286,21 @@ async function handleChat(request, env) {
     diag("chat.bad-base-url", { error: baseUrlError });
     return json({ error: baseUrlError }, 400);
   }
+  const usesGeminiNative = isGeminiNative(baseUrl);
+  if (usesGeminiNative && keySource !== "client") {
+    return json({ error: "Gemini 原生接口需要填写 Google AI Studio 的 API Key。" }, 400);
+  }
   const model = typeof payload.model === "string" && payload.model.trim() ? payload.model.trim() : env.OPENCODE_GO_MODEL || "deepseek-v4-pro";
   const lowerModel = model.toLowerCase();
   const endpointPath = providerRoute(baseUrl, lowerModel, payload.provider_protocol);
+  const usesGemini = endpointPath === "/gemini";
   const usesAnthropicEndpoint = endpointPath === "/messages";
   const usesResponses = endpointPath === "/responses";
   const modelSupportsReasoning = supportsReasoning(model);
   const maxTokens = Number.isSafeInteger(payload.max_tokens) && payload.max_tokens > 0
     ? payload.max_tokens
     : void 0;
-  const reasoningParams = providerReasoningParams(endpointPath, payload.reasoning_effort, maxTokens ?? 65536);
+  const reasoningParams = usesGemini ? {} : providerReasoningParams(endpointPath, payload.reasoning_effort, maxTokens ?? 65536);
   const openAiMessages = [
     // OpenAI 兼容端点用 system 角色；Anthropic 兼容端点用顶层 system 字段（见下）。
     ...system ? [{ role: "system", content: system }] : [],
@@ -312,7 +319,24 @@ async function handleChat(request, env) {
     else anthropicMessages.push({ ...message });
   }
   if (usesAnthropicEndpoint && !anthropicMessages.length) return json({ error: "\u81F3\u5C11\u9700\u8981\u4E00\u6761 user \u6D88\u606F\u3002" }, 400);
-  const upstreamBody = usesAnthropicEndpoint ? JSON.stringify({
+  // Gemini's native API uses `contents` with user/model roles and merges
+  // consecutive turns of the same role.
+  const geminiContents = [];
+  for (const message of messages) {
+    const role = message.role === "assistant" ? "model" : "user";
+    const last = geminiContents[geminiContents.length - 1];
+    if (last && last.role === role) last.parts[0].text += "\n\n" + message.content;
+    else geminiContents.push({ role, parts: [{ text: message.content }] });
+  }
+  const upstreamBody = usesGemini ? JSON.stringify({
+    contents: geminiContents,
+    ...system ? { systemInstruction: { parts: [{ text: system }] } } : {},
+    generationConfig: {
+      ...maxTokens === void 0 ? {} : { maxOutputTokens: maxTokens },
+      ...typeof payload.temperature === "number" ? { temperature: payload.temperature } : {},
+      ...geminiThinkingConfig(payload.reasoning_effort, model)
+    }
+  }) : usesAnthropicEndpoint ? JSON.stringify({
     model,
     messages: anthropicMessages,
     ...system ? { system } : {},
@@ -405,11 +429,11 @@ async function handleChat(request, env) {
     try {
       upstreamController.signal.throwIfAborted();
       const sessionHeaders = providerSessionHeaders(baseUrl, payload.session_id);
-      const fetchUpstream = body => fetch(providerChatUrl(baseUrl, endpointPath), {
+      const fetchUpstream = body => fetch(providerChatUrl(baseUrl, endpointPath, model), {
         redirect: "manual",
         method: "POST",
         headers: {
-          Authorization: "Bearer " + apiKey,
+          ...providerAuthHeaders(baseUrl, apiKey),
           "Content-Type": "application/json",
           Accept: "text/event-stream",
           ...sessionHeaders
@@ -493,6 +517,18 @@ async function handleChat(request, env) {
             truncated ||= reason === "max_tokens" || reason === "model_context_window_exceeded";
             if (reason === "tool_use") throw new ChatFailure("模型返回了工具调用，当前对话无法完成这条回答。", "tool_call");
             if (reason === "pause_turn") throw new ChatFailure("模型暂停了回答。", "upstream_interrupted");
+          } else if (usesGemini) {
+            if (event.promptFeedback?.blockReason) {
+              throw new ChatFailure("模型服务因内容限制拒绝了这个请求。", "content_filter");
+            }
+            const reason = event.candidates?.[0]?.finishReason;
+            if (reason) {
+              finishedAt ??= Date.now();
+              if (reason === "MAX_TOKENS") truncated = true;
+              else if (/^(SAFETY|RECITATION|BLOCKLIST|PROHIBITED_CONTENT|SPII)$/.test(reason)) {
+                throw new ChatFailure("模型服务因内容限制中止了回答。", "content_filter");
+              }
+            }
           } else {
             const reason = event.choices?.[0]?.finish_reason;
             if (reason === "content_filter") throw new ChatFailure("模型服务因内容限制中止了回答。", "content_filter");
@@ -503,8 +539,16 @@ async function handleChat(request, env) {
             truncated ||= reason === "length";
           }
 
-          const text = event.type === "response.output_text.delta" || event.type === "response.refusal.delta" ? event.delta : deltaText(event);
-          const reasoning = event.type === "response.reasoning_summary_text.delta" ? event.delta : deltaReasoning(event);
+          let text;
+          let reasoning;
+          if (usesGemini) {
+            const parts = geminiParts(event);
+            text = parts.text;
+            reasoning = parts.reasoning;
+          } else {
+            text = event.type === "response.output_text.delta" || event.type === "response.refusal.delta" ? event.delta : deltaText(event);
+            reasoning = event.type === "response.reasoning_summary_text.delta" ? event.delta : deltaReasoning(event);
+          }
           if (typeof text === "string" && text) {
             lastContentAt = Date.now();
             receivedText += text.length;
@@ -588,17 +632,29 @@ async function handleChat(request, env) {
 }
 __name(handleChat, "handleChat");
 async function handleModels(request, env) {
-  const { key: apiKey } = upstreamApiKey(request, env);
+  const { key: apiKey, source: keySource } = upstreamApiKey(request, env);
   if (!apiKey) return json({ error: "请在设置中填写模型服务的 API Key。" }, 503);
   const { baseUrl, error: baseUrlError } = upstreamBaseUrl(request, env);
   if (baseUrlError) return json({ error: baseUrlError }, 400);
   const go = isOpenCodeGo(baseUrl);
+  const gemini = isGeminiNative(baseUrl);
+  if (gemini && keySource !== "client") {
+    return json({ error: "Gemini 原生接口需要填写 Google AI Studio 的 API Key。" }, 400);
+  }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 1e4);
   try {
-    const response = await fetch(providerModelsUrl(baseUrl), { headers: { Authorization: `Bearer ${apiKey}` }, signal: controller.signal, redirect: "manual" });
+    const response = await fetch(providerModelsUrl(baseUrl), { headers: providerAuthHeaders(baseUrl, apiKey), signal: controller.signal, redirect: "manual" });
     if (providerRedirect(response)) {
       return json({ error: "模型列表接口要求跳转，请在设置中填写模型 API 的实际地址。" }, 502);
+    }
+    if (gemini && !response.ok) {
+      // Google reports a bad key as 400 INVALID_ARGUMENT rather than 401.
+      const failure = await response.json().catch(() => null);
+      const message = String(failure?.error?.message ?? "");
+      return json({ error: /api key/i.test(message)
+        ? "Gemini 拒绝了这个 API Key，请从 Google AI Studio 重新复制。"
+        : `Gemini 模型列表请求失败（HTTP ${response.status}）${message ? "：" + message.slice(0, 160) : "。"}` }, 502);
     }
     if (response.status === 401) {
       return json({ error: go
@@ -612,6 +668,11 @@ async function handleModels(request, env) {
     }
     if (!response.ok) return json({ error: `模型列表接口返回 HTTP ${response.status}。` }, 502);
     const body = await response.json().catch(() => null);
+    if (gemini) {
+      const models = normalizeGeminiModels(body);
+      if (!models.length) return json({ error: "这个 Key 没有可用的 Gemini 对话模型。" }, 502);
+      return json({ data: models });
+    }
     const list = Array.isArray(body) ? body : body?.data;
     if (!Array.isArray(list)) return json({ error: "模型列表格式有误，请确认接口地址填写的是基础地址。" }, 502);
     if (!go) return json(body);
