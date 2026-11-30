@@ -1,10 +1,11 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BarButton, NavigationBar } from '@/components/NavigationBar'
 import { List, Row } from '@/components/List'
 import { Sheet } from '@/components/Sheet'
 import { useLumen } from '@/state/LumenContext'
 import { cn } from '@/lib/cn'
 import type { ThemeName } from '@/lib/store'
+import { GEMINI_BASE_URL, OPENCODE_GO_BASE_URL, PROVIDERS, providerLabel, providerPreset } from '@/lib/providers'
 
 const THEMES: { value: ThemeName; label: string }[] = [
   { value: 'light', label: '浅色' },
@@ -77,8 +78,9 @@ export function SettingsScreen({
               <Row
                 icon="provider"
                 label="模型服务"
-                detail={settings.apiBaseUrl.trim() ? '自定义接口' : 'OpenCode Go'}
+                detail={providerLabel(settings.provider)}
                 value={modelStatus.state === 'ready' ? '已连接' : modelStatus.state === 'loading' ? '连接中' : '未连接'}
+                onClick={() => setAdvanced(true)}
               />
               <Row
                 icon="chip"
@@ -117,10 +119,10 @@ export function SettingsScreen({
               <Row label="输出" value={formatTokens(usage.output)} />
             </List>
 
-            <List header="高级" footer="自定义接口通过 Lumen 的 Worker 连接模型服务。">
+            <List header="高级" footer="内置 OpenCode Go 与 Gemini 原生接口，也可以填自己的兼容地址。">
               <Row
                 icon="provider"
-                label="自定义接口与 API Key"
+                label="服务与 API Key"
                 onClick={() => setAdvanced(true)}
                 chevron
               />
@@ -240,25 +242,40 @@ function SliderRow({
 }
 
 function AdvancedSheet({ open, onClose, onConnected }: { open: boolean; onClose: () => void; onConnected: () => void }) {
-  const { settings, connectProvider } = useLumen()
+  const { settings, connectProvider, selectProvider } = useLumen()
+  const provider = settings.provider
+  const preset = providerPreset(provider)
   const [base, setBase] = useState(settings.apiBaseUrl)
   const [key, setKey] = useState(settings.apiKey)
   const [message, setMessage] = useState('')
   const [connecting, setConnecting] = useState(false)
   const showModelsOnDismiss = useRef(false)
 
+  // Switching services swaps in that service's saved key; keep the field in
+  // sync instead of leaving the previous service's key on screen.
+  useEffect(() => {
+    if (!open) return
+    setBase(settings.apiBaseUrl)
+    setKey(settings.apiKey)
+    setMessage('')
+  }, [open, provider, settings.apiBaseUrl, settings.apiKey])
+
   async function save() {
     if (connecting) return
-    const apiBaseUrl = base.trim()
     const apiKey = key.trim().replace(/^Bearer\s+/i, '')
-    if (apiBaseUrl && (!/^https:\/\//i.test(apiBaseUrl) || !apiKey)) {
-      setMessage('请填写以 https:// 开头的地址，以及该服务的 API Key。')
+    const apiBaseUrl = provider === 'custom' ? base.trim() : preset.baseUrl
+    if (!apiKey) {
+      setMessage(`请填写 ${preset.label} 的 API Key。`)
+      return
+    }
+    if (provider === 'custom' && !/^https:\/\//i.test(apiBaseUrl)) {
+      setMessage('请填写以 https:// 开头的接口地址，以及该服务的 API Key。')
       return
     }
     setMessage('')
     setConnecting(true)
     try {
-      await connectProvider(apiBaseUrl, apiKey)
+      await connectProvider(provider, apiBaseUrl, apiKey)
       showModelsOnDismiss.current = true
       onClose()
     } catch (error) {
@@ -269,38 +286,55 @@ function AdvancedSheet({ open, onClose, onConnected }: { open: boolean; onClose:
   }
 
   return (
-    <Sheet open={open} title="自定义接口" onClose={onClose} onDismissed={() => {
+    <Sheet open={open} title="模型服务" onClose={onClose} onDismissed={() => {
       if (!showModelsOnDismiss.current) return
       showModelsOnDismiss.current = false
       onConnected()
     }}>
+      <div className="-mx-4">
+        <List header="服务" footer={preset.keyHelp}>
+          {PROVIDERS.map(item => (
+            <Row
+              key={item.id}
+              label={item.label}
+              detail={item.detail}
+              selected={provider === item.id}
+              onClick={() => selectProvider(item.id)}
+            />
+          ))}
+        </List>
+      </div>
       <div className="space-y-4 pb-2">
-        <label className="block">
-          <span className="section-label mb-1.5 block">接口地址</span>
-          <input
-            type="url"
-            value={base}
-            onChange={event => setBase(event.target.value)}
-            placeholder="OpenCode Go 留空"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            className="h-11 w-full rounded-[11px] bg-field px-3 text-[16px] outline-none placeholder:text-quiet"
-          />
-        </label>
+        {provider === 'custom' ? (
+          <label className="block">
+            <span className="section-label mb-1.5 block">接口地址</span>
+            <input
+              type="url"
+              value={base}
+              onChange={event => setBase(event.target.value)}
+              placeholder="https://api.openai.com/v1"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              className="h-11 w-full rounded-[11px] bg-field px-3 text-[16px] outline-none placeholder:text-quiet"
+            />
+          </label>
+        ) : (
+          <p className="text-[13px] leading-relaxed text-quiet">
+            内置地址：<span className="break-all font-mono">{provider === 'gemini' ? GEMINI_BASE_URL : OPENCODE_GO_BASE_URL}</span>
+          </p>
+        )}
         <label className="block">
           <span className="section-label mb-1.5 block">API Key</span>
           <input
             type="password"
             value={key}
             onChange={event => setKey(event.target.value)}
+            placeholder={preset.keyHint}
             autoComplete="off"
-            className="h-11 w-full rounded-[11px] bg-field px-3 text-[16px] outline-none"
+            className="h-11 w-full rounded-[11px] bg-field px-3 text-[16px] outline-none placeholder:text-quiet"
           />
         </label>
-        <p className="text-[13px] leading-relaxed text-quiet">
-          OpenCode Go 的接口地址留空即可。Key 从订阅所在工作区的个人 API Keys 中复制。
-        </p>
         <button
           type="button"
           onClick={() => void save()}

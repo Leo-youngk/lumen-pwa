@@ -8,6 +8,19 @@
 - **四套配色**（浅色 / 深色 / 单色 / 米色）
 - 对话与设置存在本地，可选与 Worker 的 KV 同步
 
+## 模型服务
+
+设置 → 模型服务里内置两家，随时切换，各自的 Key 会分别保存：
+
+| 服务 | 接口 | 协议 |
+| --- | --- | --- |
+| OpenCode Go | `https://opencode.ai/inference/go`（留空走服务端默认） | chat-completions / responses / messages 自动路由 |
+| Gemini 原生 | `https://generativelanguage.googleapis.com/v1beta` | `streamGenerateContent?alt=sse`，`x-goog-api-key` 鉴权 |
+
+Gemini 走的是原生 `generateContent` 接口，不是 OpenAI 兼容层：`contents` 里的 assistant 会转成 `model`，system 提示放进 `systemInstruction`，思考强度映射为 `thinkingConfig.thinkingBudget`（`none` 在 2.5 Pro 上无法关闭，会省略该字段）。协议由 Worker 根据 `X-Api-Base` 自动判断，前端不需要额外配置。
+
+自定义接口仍按 OpenAI/Anthropic 兼容端点处理（`/chat/completions`、`/responses`、`/messages`）。
+
 ## 目录
 
 ```

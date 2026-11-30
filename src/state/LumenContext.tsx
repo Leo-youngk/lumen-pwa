@@ -32,10 +32,12 @@ import {
   saveSettings,
   type Conversation,
   type Message,
+  type ProviderId,
   type Settings,
   type UsageState,
   type UsageReport,
 } from '@/lib/store'
+import { providerPreset } from '@/lib/providers'
 
 type Status = 'checking' | 'authenticated' | 'unauthenticated' | 'unavailable'
 
@@ -49,7 +51,8 @@ interface LumenContextValue {
   retrySession: () => void
   settings: Settings
   updateSettings: (patch: Partial<Settings>) => void
-  connectProvider: (apiBaseUrl: string, apiKey: string) => Promise<void>
+  connectProvider: (provider: ProviderId, apiBaseUrl: string, apiKey: string) => Promise<void>
+  selectProvider: (provider: ProviderId) => void
   resetSettings: () => void
 
   models: ModelOption[]
@@ -202,6 +205,13 @@ export function LumenProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (status !== 'authenticated') return
+    // Gemini and custom endpoints only work with the person's own key; asking
+    // without one would borrow the server's Go key and fail confusingly.
+    if (settings.provider !== 'opencode-go' && !settings.apiKey.trim()) {
+      setModels([])
+      setModelStatus({ state: 'error', message: '填写 API Key 后即可读取模型列表。' })
+      return
+    }
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
     setModelStatus({ state: 'loading' })
@@ -229,7 +239,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         })
       })
     return () => controller.abort()
-  }, [client, status, settings.apiBaseUrl, settings.apiKey, modelRefresh])
+  }, [client, status, settings.provider, settings.apiBaseUrl, settings.apiKey, modelRefresh])
 
   /* -------------------------------------------------------------- persist */
 
@@ -258,22 +268,51 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     setSettings(current => ({ ...current, ...patch }))
   }, [])
 
-  const connectProvider = useCallback(async (apiBaseUrl: string, apiKey: string) => {
+  const connectProvider = useCallback(async (provider: ProviderId, apiBaseUrl: string, apiKey: string) => {
     const config = { apiBaseUrl, apiKey }
     const probe = new LumenClient('', { headers: () => providerHeaders(config) })
     const list = await probe.models(AbortSignal.timeout?.(12_000))
     if (!list.length) throw new Error('接口没有返回可选模型。')
     setModels(list)
     setModelStatus({ state: 'ready' })
-    updateSettings(config)
-  }, [updateSettings])
+    setSettings(current => ({
+      ...current,
+      provider,
+      apiBaseUrl,
+      apiKey,
+      ...provider === 'custom' ? { customBaseUrl: apiBaseUrl } : {},
+      providerKeys: { ...current.providerKeys, [provider]: apiKey },
+    }))
+  }, [])
+
+  /**
+   * Switch services without losing the other one's key. The Go preset keeps an
+   * empty base URL so the Worker falls back to its server default.
+   */
+  const selectProvider = useCallback((provider: ProviderId) => {
+    setSettings(current => {
+      if (current.provider === provider) return current
+      const preset = providerPreset(provider)
+      const providerKeys = { ...current.providerKeys, [current.provider]: current.apiKey }
+      return {
+        ...current,
+        provider,
+        providerKeys,
+        apiBaseUrl: provider === 'custom' ? current.customBaseUrl : preset.baseUrl,
+        apiKey: providerKeys[provider] ?? '',
+      }
+    })
+  }, [])
 
   const resetSettings = useCallback(() => {
     setSettings(current => ({
       ...DEFAULT_SETTINGS,
       // Appearance resets should not wipe the person's own provider setup.
+      provider: current.provider,
       apiBaseUrl: current.apiBaseUrl,
       apiKey: current.apiKey,
+      customBaseUrl: current.customBaseUrl,
+      providerKeys: current.providerKeys,
       reasoningByModel: current.reasoningByModel,
       outputTokenLimit: current.outputTokenLimit,
     }))
@@ -683,6 +722,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     settings,
     updateSettings,
     connectProvider,
+    selectProvider,
     resetSettings,
     models,
     modelStatus,
