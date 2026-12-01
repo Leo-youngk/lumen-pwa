@@ -451,7 +451,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       const testConnection = modelConnection(profile)
       const list = await discoverModels(testConnection, AbortSignal.timeout(12_000))
       count = list.length
-      const model = list.find(item => item.id === modelRef.current) ?? list[0]
+      const model = list[0]?.protocol === 'gemini' ? list[0] : list.find(item => item.id === modelRef.current) ?? list[0]
       if (!model) throw new Error('服务没有返回可用的对话模型。')
       let text = ''
       await testConnection.client.chat({
@@ -631,13 +631,11 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         return
       }
       const question = modelContent(user)
-      const selectedModel = models.find(option => option.id === conversation.model)
+      let selectedModel = models.find(option => option.id === conversation.model)
         ?? models.find(option => option.id === modelRef.current) ?? models[0]
-      const selectedId = selectedModel?.id ?? conversation.model
+      let selectedId = selectedModel?.id ?? conversation.model
       const currentSettings = settingsRef.current
       const profile = activeProviderRef.current
-      const savedEffort = currentSettings.reasoningByModel?.[selectedId]
-      const effort = selectedModel?.reasoningOptions.find(option => option === savedEffort)
       const readingEffort = selectedModel?.reasoningOptions.find(option => option === 'none')
       const requestedOutput = resolveOutputLimit(selectedModel, currentSettings.outputTokenLimit)
       const requestClient = connection.client
@@ -734,6 +732,8 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         const continuation = streamAnswer && continuing ? continuationWriter(answer.content, appendText) : undefined
 
         try {
+          const savedEffort = currentSettings.reasoningByModel?.[selectedId]
+          const effort = selectedModel?.reasoningOptions.find(option => option === savedEffort)
           await requestClient.chat({
             ...body, model: selectedId, session_id: conversationId,
             provider_protocol: selectedModel?.protocol,
@@ -899,19 +899,46 @@ export function LumenProvider({ children }: { children: ReactNode }) {
             await writeAnswer(reduced.system)
           }
         } else {
-          if (maxOutput !== undefined && selectedModel?.contextTokens) {
+          function availableOutput() {
+            const budget = resolveOutputLimit(selectedModel, currentSettings.outputTokenLimit)
+            if (budget === undefined || !selectedModel?.contextTokens) return budget
             const encoder = new TextEncoder()
             const input = messages.reduce((total, message) =>
               total + encoder.encode(message.content + (message.reasoning_content ?? '')).length + 12, 1024)
-            maxOutput = Math.min(maxOutput, selectedModel.contextTokens - input)
-            if (maxOutput < 16) throw new Error('对话历史占用了模型的上下文，请新建对话后重试。')
+            const limit = Math.min(budget, selectedModel.contextTokens - input)
+            if (limit < 16) throw new Error('对话历史占用了模型的上下文，请新建对话后重试。')
+            return limit
           }
-          await writeAnswer()
+          maxOutput = availableOutput()
+          try {
+            await writeAnswer()
+          } catch (failure) {
+            if (connection.manualModel || answerStarted || continuing || controller.signal.aborted
+              || !(failure instanceof ApiError) || failure.code !== 'provider_model_unavailable') throw failure
+            const replacementIds = selectedId === 'gemini-2.5-flash'
+              ? ['gemini-3.5-flash-lite', failure.replacementModel]
+              : [failure.replacementModel]
+            const replacement = replacementIds
+              .map(id => models.find(model => model.id === id && model.id !== selectedId && model.protocol === 'gemini'))
+              .find(model => model !== undefined)
+            if (!replacement) throw failure
+            const unavailableId = selectedId
+            selectedModel = replacement
+            selectedId = replacement.id
+            maxOutput = availableOutput()
+            retryCount += 1
+            await writeAnswer()
+            if (modelRef.current === unavailableId && profile?.id === activeProviderRef.current?.id) {
+              setModelState(selectedId)
+              saveModel(selectedId)
+            }
+          }
         }
         // Commit the streamed text once, in a single update.
         const final = endStream(answerId)
         setConversations(current => current.map(item => item.id !== conversationId ? item : {
           ...item,
+          model: selectedId,
           messages: item.messages.map(message => message.id === answerId
             ? {
                 ...message,

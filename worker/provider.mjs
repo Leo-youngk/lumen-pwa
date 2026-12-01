@@ -26,11 +26,12 @@ export function providerProtocol(baseUrl, selected) {
   if (hostname === 'api.openai.com') return 'responses'
 }
 
-export function providerBaseUrl(baseUrl) {
+export function providerBaseUrl(baseUrl, protocol) {
   const { origin, hostname, pathname } = new URL(baseUrl)
   let path = pathname.replace(/\/+$/, '')
     .replace(/\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/, '')
     .replace(/\/(?:chat\/completions|responses|messages|models)$/, '')
+  if (protocol === 'gemini' && hostname === 'generativelanguage.googleapis.com') path = path.replace(/\/openai$/, '')
   if (!path) {
     if (hostname === 'generativelanguage.googleapis.com') path = '/v1beta'
     if (hostname === 'api.openai.com' || hostname === 'api.anthropic.com') path = '/v1'
@@ -78,14 +79,14 @@ export function geminiThinkingConfig(model, effort) {
   if (/^gemini-2\.5-flash/i.test(model) && effort === 'none') return { thinkingBudget: 0 }
 }
 
-export function providerModelsUrl(baseUrl) {
-  return isOpenCodeGo(baseUrl) ? `${goBaseUrl}/v1/models` : `${providerBaseUrl(baseUrl)}/models`
+export function providerModelsUrl(baseUrl, protocol) {
+  return isOpenCodeGo(baseUrl) ? `${goBaseUrl}/v1/models` : `${providerBaseUrl(baseUrl, protocol)}/models`
 }
 
 export function providerChatUrl(baseUrl, endpoint, model) {
   const go = isOpenCodeGo(baseUrl)
   if (endpoint === ':streamGenerateContent') {
-    const base = go ? `${goBaseUrl}/google/v1beta` : providerBaseUrl(baseUrl)
+    const base = go ? `${goBaseUrl}/google/v1beta` : providerBaseUrl(baseUrl, 'gemini')
     const id = encodeURIComponent(model.replace(/^models\//, ''))
     return `${base}/models/${id}:streamGenerateContent?alt=sse`
   }
@@ -107,6 +108,21 @@ export function providerAuthHeaders(baseUrl, protocol, apiKey) {
     ...(hostname === 'api.anthropic.com' ? {} : { Authorization: `Bearer ${apiKey}` }),
   }
   return { Authorization: `Bearer ${apiKey}` }
+}
+
+export function isDirectGemini(baseUrl) {
+  return new URL(baseUrl).hostname === 'generativelanguage.googleapis.com'
+}
+
+const geminiPreferredModels = new Map([
+  ['gemini-3.5-flash-lite', 0],
+  ['gemini-3.8-flash', 1],
+  ['gemini-flash-latest', 2],
+  ['gemini-flash-lite-latest', 3],
+])
+
+export function geminiDefaultPriority(model) {
+  return geminiPreferredModels.get(model) ?? 4
 }
 
 export function isDirectOpenAi(baseUrl) {

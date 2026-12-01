@@ -1,6 +1,6 @@
 import { handleEpub } from './epub.mjs';
 import { createParser } from 'eventsource-parser';
-import { goBaseUrl, isOpenCodeGo, providerRoute, providerProtocol, providerReasoningParams, providerChatUrl, providerModelsUrl, providerAuthHeaders, isDirectOpenAi, geminiThinkingConfig, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
+import { goBaseUrl, isOpenCodeGo, providerRoute, providerProtocol, providerReasoningParams, providerChatUrl, providerModelsUrl, providerAuthHeaders, isDirectOpenAi, isDirectGemini, geminiDefaultPriority, geminiThinkingConfig, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
 
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
@@ -157,14 +157,15 @@ function deltaReasoning(event) {
 }
 __name(deltaReasoning, "deltaReasoning");
 class ChatFailure extends Error {
-  constructor(message, code, status = 502, retryAfterMs) {
+  constructor(message, code, status = 502, retryAfterMs, replacementModel) {
     super(message);
     this.code = code;
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.replacementModel = replacementModel;
   }
 }
-function providerFailure(data, status, retryAfter) {
+function providerFailure(data, status, retryAfter, nativeGemini = false) {
   const detail = data?.response?.error ?? data?.error ?? data
   const message = typeof detail === 'string' ? detail : detail?.message
   const rawCode = String(detail?.code ?? detail?.status ?? detail?.type ?? data?.response?.incomplete_details?.reason ?? '')
@@ -190,6 +191,13 @@ function providerFailure(data, status, retryAfter) {
   }
   if (http >= 500 || /overload|server_error|unavailable|internal(?:_error)?$/.test(code)) {
     return new ChatFailure('模型服务暂时繁忙，请稍后重试。', 'upstream_unavailable', 503)
+  }
+  if (nativeGemini && http === 404 && /no longer available to new users/i.test(message ?? '')) {
+    const replacement = /(?:use|switch to) models\/([a-z0-9][a-z0-9.-]{1,100})/i.exec(message)?.[1]
+    return new ChatFailure(
+      replacement ? `Google 未向当前项目开放此模型。请改用 ${replacement}。` : 'Google 未向当前项目开放此模型。请选择其他 Gemini 模型。',
+      'provider_model_unavailable', 404, undefined, replacement,
+    )
   }
   if (http === 404 || /model_not_found/.test(code)) {
     return new ChatFailure('模型或推理接口不存在，请检查模型 ID、接口地址和协议。', 'provider_not_found', 404)
@@ -486,7 +494,7 @@ async function handleChat(request, env) {
       if (!upstream.ok) {
         let data;
         try { data = JSON.parse(detail ?? await upstream.text()); } catch {}
-        throw providerFailure(data, upstream.status, upstream.headers.get("Retry-After"));
+        throw providerFailure(data, upstream.status, upstream.headers.get("Retry-After"), usesGemini && isDirectGemini(baseUrl));
       }
       if (!upstream.body) throw new ChatFailure("模型服务没有返回内容。", "upstream_interrupted");
       function sendPart(type, text) {
@@ -671,7 +679,7 @@ async function handleChat(request, env) {
       if (reported) pending.push(sse(reported));
       if (failure) pending.push(sse({
         type: "error", error: failure.message, code: failure.code,
-        status: failure.status, retryAfterMs: failure.retryAfterMs
+        status: failure.status, retryAfterMs: failure.retryAfterMs, replacementModel: failure.replacementModel
       }));
       pending.push(sse({ type: "done" }));
       await write(pending.join(""));
@@ -700,7 +708,7 @@ async function handleModels(request, env) {
   const go = isOpenCodeGo(baseUrl)
   const gemini = !go && protocol === 'gemini'
   const anthropic = !go && protocol === 'messages'
-  const modelsUrl = providerModelsUrl(baseUrl)
+  const modelsUrl = providerModelsUrl(baseUrl, protocol)
   const controller = new AbortController()
   const abort = () => controller.abort(request.signal.reason)
   request.signal.addEventListener('abort', abort, { once: true })
@@ -762,6 +770,7 @@ async function handleModels(request, env) {
       if (typeof cursor !== 'string' || !cursor || seenCursors.has(cursor)) break
       seenCursors.add(cursor)
     }
+    if (gemini && isDirectGemini(baseUrl)) models.sort((a, b) => geminiDefaultPriority(a.id) - geminiDefaultPriority(b.id))
     if (!models.length) return json({ error: '服务没有列出可用的对话模型。可以在服务设置中填入模型 ID。' }, 404)
     return json({ data: models })
   } catch {

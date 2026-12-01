@@ -452,3 +452,39 @@ test('short overloads back off twice, while a started reply is never restarted',
   await assert.rejects(retryModel(task, controller.signal, { canRetry: () => false }), { code: 'upstream_unavailable' })
   assert.equal(calls, 1)
 })
+
+test('native Gemini prefers current Flash models while keeping the legacy catalog entries', async t => {
+  const headers = {
+    ...await loginHeaders(), 'X-Api-Key': 'gemini-fixture', 'X-Api-Protocol': 'gemini',
+    'X-Api-Base': 'https://generativelanguage.googleapis.com/v1beta/openai',
+  }
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100')
+    assert.equal(options.headers['x-goog-api-key'], 'gemini-fixture')
+    return Response.json({ models: [
+      'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-3.8-flash', 'gemini-3.5-flash-lite',
+    ].map(id => ({ name: 'models/' + id, supportedGenerationMethods: ['generateContent'] })) })
+  })
+  const result = await worker.fetch(new Request('https://test.local/api/models', { headers }), env)
+  assert.deepEqual((await result.json()).data.map(model => model.id), [
+    'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest', 'gemini-2.5-flash',
+  ])
+})
+
+test('a native Gemini eligibility 404 carries the recommended model through SSE', async t => {
+  const headers = {
+    ...await loginHeaders(), 'X-Api-Key': 'gemini-fixture', 'X-Api-Protocol': 'gemini',
+    'X-Api-Base': 'https://generativelanguage.googleapis.com/v1beta/openai',
+  }
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse')
+    return Response.json({ error: { code: 404, status: 'NOT_FOUND',
+      message: 'This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.8-flash for the latest features.' } },
+    { status: 404 })
+  })
+  const response = await send(headers, { ...question, model: 'gemini-2.5-flash' })
+  t.mock.method(globalThis, 'fetch', async () => response)
+  await assert.rejects(new LumenClient().chat(question, () => {}), {
+    status: 404, code: 'provider_model_unavailable', replacementModel: 'gemini-3.8-flash',
+  })
+})
