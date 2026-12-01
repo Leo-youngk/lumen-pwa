@@ -76,7 +76,7 @@ export function ChatScreen({
   const visible = messages.length > visibleCount ? messages.slice(messages.length - visibleCount) : messages
   const hiddenCount = messages.length - visible.length
   const generating = streamingId === active?.id
-  const modelReady = modelStatus.state === 'ready' && models.length > 0
+  const modelReady = modelStatus.state === 'ready' && Boolean(model)
   const canRetry = !streaming && !uploading && modelReady
   const last = messages.at(-1)
   const canContinue = last?.role === 'assistant' && last.incomplete && Boolean(last.content.trim())
@@ -192,7 +192,7 @@ export function ChatScreen({
             aria-label="选择模型"
             className="inline-flex h-11 max-w-full items-center gap-1.5 rounded-full px-2.5 text-[14px] font-medium text-secondary active:bg-field"
           >
-            <span className="min-w-0 truncate">{models.length ? modelLabel(active?.model || model) : '模型'}</span>
+            <span className="min-w-0 truncate">{model ? modelLabel(model) : '选择模型'}</span>
             <Icon name="down" size={12} className="shrink-0 text-quiet" />
           </button>
         }
@@ -344,11 +344,13 @@ export function ChatScreen({
             </button>
           </div>
         ) : undefined}
-        context={active?.book || quote || uploading || modelStatus.state !== 'ready' || !models.length ? (
+        context={active?.book || quote || uploading || !modelReady ? (
           <div className="min-w-0 space-y-1 pb-0.5">
-            {modelStatus.state !== 'ready' || !models.length ? (
+            {!modelReady ? (
               <p role="status" className="px-2 text-[13px] text-quiet">
-                {modelStatus.state === 'loading' ? '正在连接模型…' : '模型暂不可用，点顶部模型名称可重新连接。'}
+                {modelStatus.state === 'loading' ? '正在读取模型列表…'
+                  : modelStatus.state === 'error' || !models.length ? '模型列表暂不可用'
+                    : '先在顶部选择模型，再发送消息。'}
               </p>
             ) : null}
             {uploading ? <p role="status" className="px-2 text-[13px] text-quiet">{importStatus}</p> : null}

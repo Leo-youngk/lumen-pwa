@@ -98,8 +98,8 @@ export function SettingsScreen({
               <Row
                 icon="chip"
                 tone="blue"
-                label="默认模型"
-                value={modelLabel(model)}
+                label="当前模型"
+                value={model ? modelLabel(model) : '请选择'}
                 onClick={onOpenModels}
               />
               <Row

@@ -210,6 +210,7 @@ test('Worker distinguishes successful completion from EOF after partial text and
     const response = await worker.fetch(new Request(origin + '/api/chat', {
       method: 'POST', headers,
       body: JSON.stringify({
+        model: 'deepseek-v4-pro',
         system: '第 2 章 · 全书末尾线索',
         messages: [{ role: 'user', content: '测试问题' }],
       }),
@@ -316,7 +317,7 @@ test('provider redirects are surfaced without forwarding the provider key', asyn
   const headers = { ...login, 'X-Api-Base': 'https://models.example.com/v1', 'X-Api-Key': 'fixture' }
   const models = await worker.fetch(new Request(origin + '/api/models', { headers }), env)
   const chat = await worker.fetch(new Request(origin + '/api/chat', {
-    method: 'POST', headers, body: JSON.stringify({ messages: [{ role: 'user', content: 'Hi' }] }),
+    method: 'POST', headers, body: JSON.stringify({ model: 'deepseek-v4-pro', messages: [{ role: 'user', content: 'Hi' }] }),
   }), env)
   assert.equal(models.status, 502)
   assert.match((await models.json()).error, /要求跳转/)

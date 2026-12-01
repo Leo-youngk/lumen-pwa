@@ -9,10 +9,10 @@ import { REASONING_LABELS, formatCapacity } from '@/lib/api'
 import { limitsUnknown, outputPresetsFor, resolveOutputLimit } from '@/lib/modelLimits'
 
 export function ModelSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { active, models, model, setModel, modelStatus, refreshModels, settings, updateSettings } = useLumen()
+  const { active, models, model, setModel, modelStatus, refreshModels, settings, updateSettings, streaming } = useLumen()
   const [query, setQuery] = useState('')
   const searchable = models.length > 8
-  const selected = models.find(item => item.id === active?.model) ?? models.find(item => item.id === model) ?? models[0]
+  const selected = models.find(item => item.id === model)
   const selectedEffort = selected?.reasoningOptions.find(level => level === settings.reasoningByModel?.[selected.id])
   const output = settings.outputTokenLimit === 'max' && !selected?.outputTokens ? 'auto' : settings.outputTokenLimit
   // Steps follow the model instead of a fixed list: a 200K model should never
@@ -45,7 +45,7 @@ export function ModelSheet({ open, onClose }: { open: boolean; onClose: () => vo
         <div className="flex items-center justify-between px-4 pb-3">
           <p role="status" className="text-[13px] text-quiet">
             {modelStatus.state === 'ready'
-              ? `共 ${models.length} 个可用模型`
+              ? `共 ${models.length} 个模型`
               : modelStatus.state === 'loading'
                 ? '正在读取模型…'
                 : modelStatus.message}
@@ -133,6 +133,7 @@ export function ModelSheet({ open, onClose }: { open: boolean; onClose: () => vo
                   key={option.id}
                   type="button"
                   aria-pressed={picked}
+                  disabled={streaming}
                   onClick={() => {
                     setModel(option.id)
                     onClose()

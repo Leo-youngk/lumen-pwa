@@ -39,7 +39,7 @@ import {
   getBook,
   isPinned,
   loadConversations,
-  loadModel,
+  loadModelChoices,
   loadSettings,
   loadSyncCode,
   loadUsage,
@@ -47,7 +47,7 @@ import {
   recordUsage,
   restoreConversations,
   saveConversations,
-  saveModel,
+  saveModelChoices,
   saveSettings,
   type Conversation,
   type Message,
@@ -109,7 +109,8 @@ interface LumenContextValue {
   selectProvider: (id: string) => void
   saveProvider: (profile: ProviderProfile) => void
   removeProvider: (id: string) => void
-  testProvider: (profile: ProviderProfile) => Promise<{ ok: boolean; message: string; count: number }>
+  listProviderModels: (profile: ProviderProfile) => Promise<ModelOption[]>
+  testProvider: (profile: ProviderProfile, model: ModelOption) => Promise<void>
 
   metrics: RequestMetrics[]
   clearRequestMetrics: () => void
@@ -179,12 +180,13 @@ export function useLumen(): LumenContextValue {
  * state update, and the refs that mirror state are not refreshed until the
  * next render, so reading them back immediately would find nothing.
  */
-function makeConversation(seed: Partial<Conversation> = {}, fallbackModel = ''): Conversation {
+function makeConversation(seed: Partial<Conversation> = {}): Conversation {
   const now = Date.now()
   return {
     id: seed.id ?? newId(),
     title: seed.title ?? '新对话',
-    model: seed.model ?? fallbackModel,
+    model: seed.model ?? '',
+    modelProviderId: seed.modelProviderId,
     messages: seed.messages ?? [],
     book: seed.book,
     createdAt: seed.createdAt ?? now,
@@ -212,7 +214,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   const [activeId, setActiveId] = useState<string | null>(null)
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
   const [modelRefresh, setModelRefresh] = useState(0)
-  const [model, setModelState] = useState<string>(() => loadModel() || DEFAULT_SETTINGS.defaultModel)
+  const [modelChoices, setModelChoices] = useState(loadModelChoices)
   const [streaming, setStreaming] = useState(false)
   const [streamingId, setStreamingId] = useState<string | null>(null)
   const [readingProgress, setReadingProgress] = useState<ReadingProgress | null>(null)
@@ -237,10 +239,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   conversationsRef.current = conversations
   const activeIdRef = useRef(activeId)
   activeIdRef.current = activeId
-  const modelRef = useRef(model)
-  modelRef.current = model
-  const providersRef = useRef(providers)
-  providersRef.current = providers
   const activeProviderIdRef = useRef(activeProviderId)
   activeProviderIdRef.current = activeProviderId
   const abortRef = useRef<AbortController | null>(null)
@@ -271,6 +269,18 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   )
   const models = catalog?.connection === connection ? catalog.models : emptyCatalog
   const modelStatus = catalog?.connection === connection ? catalog.status : pendingCatalog
+  const providerScope = providerId ?? 'legacy'
+  const chosenModelId = connection.manualModel?.id ?? modelChoices[providerScope]
+  const selectedModelFor = useCallback((conversation?: Conversation | null) => {
+    if (conversation?.modelProviderId && conversation.modelProviderId !== providerScope) return undefined
+    const id = conversation?.model || chosenModelId
+    return models.find(option => option.id === id)
+  }, [models, providerScope, chosenModelId])
+  const active = useMemo(
+    () => conversations.find(item => item.id === activeId) ?? null,
+    [conversations, activeId],
+  )
+  const model = selectedModelFor(active)?.id ?? ''
   const client = useMemo(() => new LumenClient(), [])
 
   /* ------------------------------------------------------------ bootstrap */
@@ -314,11 +324,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         if (controller.signal.aborted) return
         if (!list.length) throw new Error('服务没有返回可用的对话模型。')
         setCatalog({ connection, models: list, status: { state: 'ready' } })
-        if (!list.some(item => item.id === modelRef.current)) {
-          const preferred = list.find(item => item.id === settingsRef.current.defaultModel) ?? list[0]!
-          setModelState(preferred.id)
-          saveModel(preferred.id)
-        }
       })
       .catch((failure: unknown) => {
         if (controller.signal.aborted) return
@@ -445,30 +450,18 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
-  const testProvider = useCallback(async (profile: ProviderProfile) => {
-    let count = 0
-    try {
-      const testConnection = modelConnection(profile)
-      const list = await discoverModels(testConnection, AbortSignal.timeout(12_000))
-      count = list.length
-      const model = list[0]?.protocol === 'gemini' ? list[0] : list.find(item => item.id === modelRef.current) ?? list[0]
-      if (!model) throw new Error('服务没有返回可用的对话模型。')
-      let text = ''
-      await testConnection.client.chat({
-        model: model.id,
-        provider_protocol: model.protocol,
-        messages: [{ role: 'user', content: 'Reply with OK.' }],
-        max_tokens: Math.min(model.outputTokens ?? 1024, 1024),
-      }, event => { if (event.type === 'text') text += event.text }, AbortSignal.timeout(35_000))
-      if (!text.trim()) throw new Error('推理测试未收到正文。')
-      return { ok: true, message: `模型 ${model.name} 已成功返回测试回复。`, count }
-    } catch (failure) {
-      return {
-        ok: false,
-        message: failure instanceof Error ? failure.message : '连接失败。',
-        count,
-      }
-    }
+  const listProviderModels = useCallback((profile: ProviderProfile) =>
+    discoverModels(modelConnection(profile), AbortSignal.timeout(12_000)), [])
+
+  const testProvider = useCallback(async (profile: ProviderProfile, model: ModelOption) => {
+    let text = ''
+    await modelConnection(profile).client.chat({
+      model: model.id,
+      provider_protocol: model.protocol,
+      messages: [{ role: 'user', content: 'Reply with OK.' }],
+      max_tokens: Math.min(model.outputTokens ?? 1024, 1024),
+    }, event => { if (event.type === 'text') text += event.text }, AbortSignal.timeout(35_000))
+    if (!text.trim()) throw new Error('推理测试未收到正文。')
   }, [])
 
   const clearRequestMetrics = useCallback(() => {
@@ -539,17 +532,20 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const setModel = useCallback((id: string) => {
-    setModelState(id)
-    saveModel(id)
+    if (abortRef.current || !models.some(item => item.id === id)) return
+    const choices = { ...modelChoices, [providerScope]: id }
+    setModelChoices(choices)
+    saveModelChoices(choices)
     const target = activeIdRef.current
     if (target) {
       setConversations(current =>
         current.map(item =>
-          item.id === target ? { ...item, model: id, updatedAt: Date.now() } : item,
+          item.id === target ? { ...item, model: id, modelProviderId: providerScope, updatedAt: Date.now() } : item,
         ),
       )
+      setError(null)
     }
-  }, [])
+  }, [modelChoices, models, providerScope])
 
   const modelLabel = useCallback(
     (id: string) => models.find(item => item.id === id)?.name ?? id,
@@ -558,21 +554,17 @@ export function LumenProvider({ children }: { children: ReactNode }) {
 
   /* -------------------------------------------------------- conversations */
 
-  const active = useMemo(
-    () => conversations.find(item => item.id === activeId) ?? null,
-    [conversations, activeId],
-  )
-
   const openConversation = useCallback((id: string | null) => {
     activeIdRef.current = id
     setActiveId(id)
   }, [])
 
   const startConversation = useCallback((seed: Partial<Conversation>, open: boolean) => {
-    const conversation = makeConversation(seed, modelRef.current)
+    const selected = selectedModelFor()
+    const conversation = makeConversation({ model: selected?.id, modelProviderId: selected ? providerScope : undefined, ...seed })
     setConversations(current => [conversation, ...current])
     if (open) openConversation(conversation.id)
-  }, [openConversation])
+  }, [openConversation, providerScope, selectedModelFor])
 
   const updateConversation = useCallback((id: string, patch: Partial<Conversation>) => {
     setConversations(current =>
@@ -589,10 +581,11 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     const branch = makeConversation({
       title: `${source.title} · 分支`,
       model: source.model,
+      modelProviderId: source.modelProviderId,
       messages: prefix.map(message => ({ ...message, id: newId() })),
       book: source.book,
       branchOrigin: { conversationId: sourceId, messageId },
-    }, modelRef.current)
+    })
     setConversations(current => [branch, ...current])
     openConversation(branch.id)
     return branch.id
@@ -630,10 +623,13 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         setError({ id: conversationId, message: '模型列表尚未就绪，请刷新后重试。' })
         return
       }
+      const selectedModel = selectedModelFor(conversation)
+      if (!selectedModel) {
+        setError({ id: conversationId, message: '请先为这个对话选择模型。' })
+        return
+      }
       const question = modelContent(user)
-      let selectedModel = models.find(option => option.id === conversation.model)
-        ?? models.find(option => option.id === modelRef.current) ?? models[0]
-      let selectedId = selectedModel?.id ?? conversation.model
+      const selectedId = selectedModel.id
       const currentSettings = settingsRef.current
       const profile = activeProviderRef.current
       const readingEffort = selectedModel?.reasoningOptions.find(option => option === 'none')
@@ -677,6 +673,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
             ? {
                 ...item,
                 model: selectedId,
+                modelProviderId: providerScope,
                 messages: [...item.messages.filter(message => message.id !== replaceId), answer],
                 updatedAt: Date.now(),
               }
@@ -899,46 +896,19 @@ export function LumenProvider({ children }: { children: ReactNode }) {
             await writeAnswer(reduced.system)
           }
         } else {
-          function availableOutput() {
-            const budget = resolveOutputLimit(selectedModel, currentSettings.outputTokenLimit)
-            if (budget === undefined || !selectedModel?.contextTokens) return budget
+          if (maxOutput !== undefined && selectedModel.contextTokens) {
             const encoder = new TextEncoder()
             const input = messages.reduce((total, message) =>
               total + encoder.encode(message.content + (message.reasoning_content ?? '')).length + 12, 1024)
-            const limit = Math.min(budget, selectedModel.contextTokens - input)
-            if (limit < 16) throw new Error('对话历史占用了模型的上下文，请新建对话后重试。')
-            return limit
+            maxOutput = Math.min(maxOutput, selectedModel.contextTokens - input)
+            if (maxOutput < 16) throw new Error('对话历史占用了模型的上下文，请新建对话后重试。')
           }
-          maxOutput = availableOutput()
-          try {
-            await writeAnswer()
-          } catch (failure) {
-            if (connection.manualModel || answerStarted || continuing || controller.signal.aborted
-              || !(failure instanceof ApiError) || failure.code !== 'provider_model_unavailable') throw failure
-            const replacementIds = selectedId === 'gemini-2.5-flash'
-              ? ['gemini-3.5-flash-lite', failure.replacementModel]
-              : [failure.replacementModel]
-            const replacement = replacementIds
-              .map(id => models.find(model => model.id === id && model.id !== selectedId && model.protocol === 'gemini'))
-              .find(model => model !== undefined)
-            if (!replacement) throw failure
-            const unavailableId = selectedId
-            selectedModel = replacement
-            selectedId = replacement.id
-            maxOutput = availableOutput()
-            retryCount += 1
-            await writeAnswer()
-            if (modelRef.current === unavailableId && profile?.id === activeProviderRef.current?.id) {
-              setModelState(selectedId)
-              saveModel(selectedId)
-            }
-          }
+          await writeAnswer()
         }
         // Commit the streamed text once, in a single update.
         const final = endStream(answerId)
         setConversations(current => current.map(item => item.id !== conversationId ? item : {
           ...item,
-          model: selectedId,
           messages: item.messages.map(message => message.id === answerId
             ? {
                 ...message,
@@ -1023,13 +993,19 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         setStreaming(false)
       }
     },
-    [models, modelStatus, connection],
+    [models, modelStatus, connection, providerScope, selectedModelFor],
   )
 
   const send = useCallback(
     async (text: string, quote?: string) => {
       const trimmed = text.trim()
       if (!trimmed || abortRef.current || modelStatus.state !== 'ready' || !models.length) return
+
+      const existing = activeIdRef.current
+        ? conversationsRef.current.find(item => item.id === activeIdRef.current)
+        : undefined
+      const selected = selectedModelFor(existing)
+      if (!selected) return
 
       const userMessage: Message = {
         id: newId(),
@@ -1038,10 +1014,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         quote,
         createdAt: Date.now(),
       }
-
-      const existing = activeIdRef.current
-        ? conversationsRef.current.find(item => item.id === activeIdRef.current)
-        : undefined
 
       // First message in a fresh conversation: the record has to exist before
       // streaming starts, and it cannot be read back out of state yet, so it is
@@ -1054,7 +1026,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
             updatedAt: Date.now(),
           }
         : {
-            ...makeConversation({ model: modelRef.current }, modelRef.current),
+            ...makeConversation({ model: selected.id, modelProviderId: providerScope }),
             title: deriveTitle(trimmed),
             messages: [userMessage],
           }
@@ -1067,7 +1039,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
 
       await run(conversation, userMessage)
     },
-    [openConversation, run, models, modelStatus],
+    [openConversation, run, models, modelStatus, providerScope, selectedModelFor],
   )
 
   const stop = useCallback(() => {
@@ -1120,15 +1092,15 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     if (abortRef.current || modelStatus.state !== 'ready' || !models.length) {
       return { ok: false as const, error: '请等待当前生成结束并确认模型已连接。' }
     }
-    const selectedModel = models.find(option => option.id === conversation.model)
-      ?? models.find(option => option.id === modelRef.current) ?? models[0]
+    const selectedModel = selectedModelFor(conversation)
+    if (!selectedModel) return { ok: false as const, error: '请先为这个对话选择模型。' }
     const controller = new AbortController()
     abortRef.current = controller
     setStreaming(true)
     let summary = ''
     try {
       await connection.client.chat({
-        model: selectedModel?.id ?? conversation.model,
+        model: selectedModel.id,
         provider_protocol: selectedModel?.protocol,
         messages: [{ role: 'user', content: `${COMPACT_PROMPT}\n\n${transcript}` }],
         max_tokens: 1500,
@@ -1143,7 +1115,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         coveredMessageIds: plan.coveredMessageIds,
         summary: summary.trim(),
         sourceDigest: await digestOf(covered),
-        modelId: selectedModel?.id ?? conversation.model,
+        modelId: selectedModel.id,
         createdAt: Date.now(),
       }
       await saveSnapshot(snapshot)
@@ -1163,7 +1135,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       abortRef.current = null
       setStreaming(false)
     }
-  }, [connection, models, modelStatus])
+  }, [connection, models, modelStatus, selectedModelFor])
 
   const confirmCompact = useCallback(async (id: string) => {
     const { getSnapshot, saveSnapshot } = await import('@/lib/compact')
@@ -1210,6 +1182,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     selectProvider,
     saveProvider,
     removeProvider,
+    listProviderModels,
     testProvider,
     metrics,
     clearRequestMetrics,

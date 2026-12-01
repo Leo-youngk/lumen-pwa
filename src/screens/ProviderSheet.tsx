@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { ModelOption } from '@/lib/api'
 import { Sheet } from '@/components/Sheet'
 import { List, Row } from '@/components/List'
 import { Icon, IconButton } from '@/components/Icon'
@@ -6,6 +7,7 @@ import { useLumen } from '@/state/LumenContext'
 import {
   describeBaseUrl,
   maskKey,
+  manualModelOption,
   newProviderId,
   providerChoices,
   providerEndpoint,
@@ -22,7 +24,7 @@ import { cn } from '@/lib/cn'
  * its previous values and only the probe result is recorded.
  */
 export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { providers, activeProvider, selectProvider, saveProvider, removeProvider, testProvider } = useLumen()
+  const { providers, activeProvider, selectProvider, saveProvider, removeProvider, listProviderModels, testProvider } = useLumen()
   const [editing, setEditing] = useState<ProviderProfile | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<ProviderProfile | null>(null)
 
@@ -107,6 +109,7 @@ export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () =>
           saveProvider(profile)
           setEditing(null)
         }}
+        onListModels={listProviderModels}
         onTest={testProvider}
       /> : null}
 
@@ -138,12 +141,14 @@ function ProviderEditor({
   profile,
   onClose,
   onSave,
+  onListModels,
   onTest,
 }: {
   profile: ProviderProfile
   onClose: () => void
   onSave: (profile: ProviderProfile) => void
-  onTest: (profile: ProviderProfile) => Promise<{ ok: boolean; message: string; count: number }>
+  onListModels: (profile: ProviderProfile) => Promise<ModelOption[]>
+  onTest: (profile: ProviderProfile, model: ModelOption) => Promise<void>
 }) {
   const [name, setName] = useState(profile.name)
   const [baseUrl, setBaseUrl] = useState(profile.baseUrl)
@@ -153,6 +158,8 @@ function ProviderEditor({
   const [probe, setProbe] = useState(profile.probe)
   const [message, setMessage] = useState('')
   const [testing, setTesting] = useState(false)
+  const [testModels, setTestModels] = useState<ModelOption[]>([])
+  const [testModelId, setTestModelId] = useState('')
 
   const effectiveBase = providerEndpoint(baseUrl, protocol)
   const invalid = validateBaseUrl(effectiveBase)
@@ -162,14 +169,41 @@ function ProviderEditor({
     || protocol !== (profile.protocol ?? 'auto') || modelId.trim() !== (profile.modelId ?? '')
   const fields = { baseUrl: baseUrl.trim(), apiKey: apiKey.trim().replace(/^Bearer\s+/i, ''), protocol, modelId: modelId.trim() || undefined }
 
-  async function runTest() {
+  const testModel = fields.modelId ? manualModelOption(fields.modelId, protocol) : testModels.find(item => item.id === testModelId)
+
+  async function loadModels() {
     if (testing || !canCheck) return
     setTesting(true)
-    setMessage('正在获取模型并测试回复…')
-    const result = await onTest({ ...profile, ...fields })
-    setProbe({ ok: result.ok, at: Date.now(), message: result.message, modelCount: result.count })
-    setTesting(false)
-    setMessage(result.message)
+    setMessage('正在读取模型列表…')
+    setTestModelId('')
+    setTestModels([])
+    try {
+      const models = await onListModels({ ...profile, ...fields })
+      setTestModels(models)
+      setMessage(models.length ? '请选择要测试的模型。' : '服务未返回模型列表。')
+    } catch (failure) {
+      setMessage(failure instanceof Error ? failure.message : '读取模型列表失败。')
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  async function runTest() {
+    if (testing || !canCheck || !testModel) return
+    setTesting(true)
+    setMessage(`正在测试 ${testModel.name}…`)
+    try {
+      await onTest({ ...profile, ...fields }, testModel)
+      const message = `${testModel.name} 已返回测试回复。`
+      setProbe({ ok: true, at: Date.now(), message, modelCount: testModels.length || 1 })
+      setMessage(message)
+    } catch (failure) {
+      const message = failure instanceof Error ? failure.message : '连接失败。'
+      setProbe({ ok: false, at: Date.now(), message, modelCount: testModels.length || 1 })
+      setMessage(message)
+    } finally {
+      setTesting(false)
+    }
   }
 
   function save() {
@@ -195,7 +229,12 @@ function ProviderEditor({
 
   return (
     <Sheet open title={profile.name ? '编辑服务' : '添加服务'} onClose={onClose}>
-      <div className="space-y-4 pb-2" onChange={() => setMessage('')}>
+      <div className="space-y-4 pb-2" onChange={() => {
+        setMessage('')
+        setTestModels([])
+        setTestModelId('')
+        setProbe(undefined)
+      }}>
         <label className="block">
           <span className="section-label mb-1.5 block">名称</span>
           <input
@@ -262,15 +301,47 @@ function ProviderEditor({
           />
         </label>
 
-        <button
-          type="button"
-          onClick={() => void runTest()}
-          disabled={testing || !canCheck}
-          className="flex w-full items-center justify-center gap-2 rounded-[12px] bg-field py-3 text-[15px] font-medium disabled:text-quiet"
-        >
-          {testing ? <Icon name="refresh" size={16} className="animate-spin" /> : null}
-          测试模型回复
-        </button>
+        {!fields.modelId ? (
+          <button
+            type="button"
+            onClick={() => void loadModels()}
+            disabled={testing || !canCheck}
+            className="flex w-full items-center justify-center gap-2 rounded-[12px] bg-field py-3 text-[15px] font-medium disabled:text-quiet"
+          >
+            读取模型列表
+          </button>
+        ) : null}
+
+        {testModels.length > 0 ? (
+          <label className="block">
+            <span className="section-label mb-1.5 block">测试模型</span>
+            <select
+              value={testModelId}
+              onChange={event => {
+                event.stopPropagation()
+                setTestModelId(event.target.value)
+                setMessage('')
+              }}
+              disabled={testing}
+              className="h-11 w-full rounded-[11px] bg-field px-3 text-[16px]"
+            >
+              <option value="">请选择</option>
+              {testModels.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>
+        ) : null}
+
+        {fields.modelId || testModels.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => void runTest()}
+            disabled={testing || !canCheck || !testModel}
+            className="flex w-full items-center justify-center gap-2 rounded-[12px] bg-field py-3 text-[15px] font-medium disabled:text-quiet"
+          >
+            {testing && testModel ? <Icon name="refresh" size={16} className="animate-spin" /> : null}
+            测试模型回复
+          </button>
+        ) : null}
 
         {message ? (
           <p role="status" className="text-[13px] leading-relaxed text-quiet">{message}</p>

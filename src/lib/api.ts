@@ -55,7 +55,7 @@ export type ChatEvent =
   | { type: 'reasoning'; text: string }
   | { type: 'usage'; input?: number; output?: number; total?: number; cacheReadInput?: number; cacheWriteInput?: number; reasoningOutput?: number; source?: string }
   | { type: 'done' }
-  | { type: 'error'; error: string; code?: string; status?: number; retryAfterMs?: number; replacementModel?: string }
+  | { type: 'error'; error: string; code?: string; status?: number; retryAfterMs?: number }
 
 export class ApiError extends Error {
   constructor(
@@ -64,7 +64,6 @@ export class ApiError extends Error {
     readonly code?: string,
     readonly retryAfterMs?: number,
     readonly requestId?: string,
-    readonly replacementModel?: string,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -277,7 +276,7 @@ export class LumenClient {
           }
           if (event.type === 'done') completed = true
           if (event.type === 'error') {
-            failure = new ApiError(event.error || '模型服务返回了错误。', event.status ?? 200, event.code, event.retryAfterMs, requestId, event.replacementModel)
+            failure = new ApiError(event.error || '模型服务返回了错误。', event.status ?? 200, event.code, event.retryAfterMs, requestId)
           }
           onEvent(event)
         },

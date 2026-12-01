@@ -1,6 +1,6 @@
 import { handleEpub } from './epub.mjs';
 import { createParser } from 'eventsource-parser';
-import { goBaseUrl, isOpenCodeGo, providerRoute, providerProtocol, providerReasoningParams, providerChatUrl, providerModelsUrl, providerAuthHeaders, isDirectOpenAi, isDirectGemini, geminiDefaultPriority, geminiThinkingConfig, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
+import { goBaseUrl, isOpenCodeGo, providerRoute, providerProtocol, providerReasoningParams, providerChatUrl, providerModelsUrl, providerAuthHeaders, isDirectOpenAi, isDirectGemini, geminiThinkingConfig, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
 
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
@@ -157,12 +157,11 @@ function deltaReasoning(event) {
 }
 __name(deltaReasoning, "deltaReasoning");
 class ChatFailure extends Error {
-  constructor(message, code, status = 502, retryAfterMs, replacementModel) {
+  constructor(message, code, status = 502, retryAfterMs) {
     super(message);
     this.code = code;
     this.status = status;
     this.retryAfterMs = retryAfterMs;
-    this.replacementModel = replacementModel;
   }
 }
 function providerFailure(data, status, retryAfter, nativeGemini = false) {
@@ -193,11 +192,7 @@ function providerFailure(data, status, retryAfter, nativeGemini = false) {
     return new ChatFailure('模型服务暂时繁忙，请稍后重试。', 'upstream_unavailable', 503)
   }
   if (nativeGemini && http === 404 && /no longer available to new users/i.test(message ?? '')) {
-    const replacement = /(?:use|switch to) models\/([a-z0-9][a-z0-9.-]{1,100})/i.exec(message)?.[1]
-    return new ChatFailure(
-      replacement ? `Google 未向当前项目开放此模型。请改用 ${replacement}。` : 'Google 未向当前项目开放此模型。请选择其他 Gemini 模型。',
-      'provider_model_unavailable', 404, undefined, replacement,
-    )
+    return new ChatFailure('Google 未向当前项目开放此模型。请从列表中选择其他 Gemini 模型。', 'provider_model_unavailable', 404)
   }
   if (http === 404 || /model_not_found/.test(code)) {
     return new ChatFailure('模型或推理接口不存在，请检查模型 ID、接口地址和协议。', 'provider_not_found', 404)
@@ -318,7 +313,8 @@ async function handleChat(request, env) {
     diag("chat.bad-base-url", { error: baseUrlError });
     return json({ error: baseUrlError }, 400);
   }
-  const model = typeof payload.model === "string" && payload.model.trim() ? payload.model.trim() : env.OPENCODE_GO_MODEL || "deepseek-v4-pro";
+  const model = typeof payload.model === "string" ? payload.model.trim() : "";
+  if (!model) return json({ error: "请先选择模型。", code: "model_required" }, 400);
   if (model.length > 256) return json({ error: '模型 ID 太长。' }, 400)
   const serviceProtocol = request.headers.get('X-Api-Protocol')
   const endpointPath = providerRoute(baseUrl, model, payload.provider_protocol, serviceProtocol)
@@ -679,7 +675,7 @@ async function handleChat(request, env) {
       if (reported) pending.push(sse(reported));
       if (failure) pending.push(sse({
         type: "error", error: failure.message, code: failure.code,
-        status: failure.status, retryAfterMs: failure.retryAfterMs, replacementModel: failure.replacementModel
+        status: failure.status, retryAfterMs: failure.retryAfterMs
       }));
       pending.push(sse({ type: "done" }));
       await write(pending.join(""));
@@ -770,7 +766,6 @@ async function handleModels(request, env) {
       if (typeof cursor !== 'string' || !cursor || seenCursors.has(cursor)) break
       seenCursors.add(cursor)
     }
-    if (gemini && isDirectGemini(baseUrl)) models.sort((a, b) => geminiDefaultPriority(a.id) - geminiDefaultPriority(b.id))
     if (!models.length) return json({ error: '服务没有列出可用的对话模型。可以在服务设置中填入模型 ID。' }, 404)
     return json({ data: models })
   } catch {

@@ -114,17 +114,6 @@ export function isDirectGemini(baseUrl) {
   return new URL(baseUrl).hostname === 'generativelanguage.googleapis.com'
 }
 
-const geminiPreferredModels = new Map([
-  ['gemini-3.5-flash-lite', 0],
-  ['gemini-3.8-flash', 1],
-  ['gemini-flash-latest', 2],
-  ['gemini-flash-lite-latest', 3],
-])
-
-export function geminiDefaultPriority(model) {
-  return geminiPreferredModels.get(model) ?? 4
-}
-
 export function isDirectOpenAi(baseUrl) {
   return new URL(baseUrl).hostname === 'api.openai.com'
 }

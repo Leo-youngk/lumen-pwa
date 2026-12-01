@@ -10,6 +10,7 @@
 export const KEYS = {
   conversations: 'lumen.conversations.v1',
   model: 'lumen.model.v1',
+  modelChoices: 'lumen.model.choices.v1',
   settings: 'lumen.settings.v1',
   settingsBackup: 'lumen.settings.backup.v1',
   syncCode: 'lumen.syncCode',
@@ -21,7 +22,7 @@ export type ThemeName = 'light' | 'dark' | 'mono' | 'cream'
 
 export interface Settings {
   theme: ThemeName
-  /** Explicit dark-mode toggle for the `system` default. */
+  /** Legacy preference retained so old settings can still be read. */
   defaultModel: string
   apiBaseUrl: string
   apiKey: string
@@ -41,7 +42,7 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'light',
-  defaultModel: 'deepseek-v4-pro',
+  defaultModel: '',
   apiBaseUrl: '',
   apiKey: '',
   fontSize: 16,
@@ -116,6 +117,7 @@ export interface Conversation {
   id: string
   title: string
   model: string
+  modelProviderId?: string
   messages: Message[]
   book?: BookRecord
   pinned?: boolean
@@ -188,12 +190,15 @@ export function loadBackupSettings(): Partial<Settings> | null {
 
 /* ------------------------------------------------------------------ models */
 
-export function loadModel(): string {
-  return localStorage.getItem(KEYS.model) ?? ''
+export function loadModelChoices(): Record<string, string> {
+  const stored = readJson<Record<string, unknown> | null>(KEYS.modelChoices, null)
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
+  return Object.fromEntries(Object.entries(stored).filter((entry): entry is [string, string] =>
+    typeof entry[1] === 'string' && Boolean(entry[1].trim())))
 }
 
-export function saveModel(model: string): void {
-  localStorage.setItem(KEYS.model, model)
+export function saveModelChoices(choices: Record<string, string>): void {
+  writeJson(KEYS.modelChoices, choices)
 }
 
 /* ----------------------------------------------------------- conversations */

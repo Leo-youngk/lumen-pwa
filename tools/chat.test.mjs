@@ -32,7 +32,7 @@ async function send(headers, payload, signal) {
   }), env)
 }
 
-const question = { messages: [{ role: 'user', content: '测试' }] }
+const question = { model: 'deepseek-v4-pro', messages: [{ role: 'user', content: '测试' }] }
 const chunks = source => new ReadableStream({
   start(controller) {
     const bytes = new TextEncoder().encode(source)
@@ -453,7 +453,7 @@ test('short overloads back off twice, while a started reply is never restarted',
   assert.equal(calls, 1)
 })
 
-test('native Gemini prefers current Flash models while keeping the legacy catalog entries', async t => {
+test('native Gemini keeps the provider catalog order', async t => {
   const headers = {
     ...await loginHeaders(), 'X-Api-Key': 'gemini-fixture', 'X-Api-Protocol': 'gemini',
     'X-Api-Base': 'https://generativelanguage.googleapis.com/v1beta/openai',
@@ -467,16 +467,16 @@ test('native Gemini prefers current Flash models while keeping the legacy catalo
   })
   const result = await worker.fetch(new Request('https://test.local/api/models', { headers }), env)
   assert.deepEqual((await result.json()).data.map(model => model.id), [
-    'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest', 'gemini-2.5-flash',
+    'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-3.8-flash', 'gemini-3.5-flash-lite',
   ])
 })
 
-test('a native Gemini eligibility 404 carries the recommended model through SSE', async t => {
+test('a native Gemini eligibility 404 asks the user to choose another model', async t => {
   const headers = {
     ...await loginHeaders(), 'X-Api-Key': 'gemini-fixture', 'X-Api-Protocol': 'gemini',
     'X-Api-Base': 'https://generativelanguage.googleapis.com/v1beta/openai',
   }
-  t.mock.method(globalThis, 'fetch', async (url) => {
+  const upstream = t.mock.method(globalThis, 'fetch', async (url) => {
     assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse')
     return Response.json({ error: { code: 404, status: 'NOT_FOUND',
       message: 'This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.8-flash for the latest features.' } },
@@ -485,6 +485,17 @@ test('a native Gemini eligibility 404 carries the recommended model through SSE'
   const response = await send(headers, { ...question, model: 'gemini-2.5-flash' })
   t.mock.method(globalThis, 'fetch', async () => response)
   await assert.rejects(new LumenClient().chat(question, () => {}), {
-    status: 404, code: 'provider_model_unavailable', replacementModel: 'gemini-3.8-flash',
+    status: 404, code: 'provider_model_unavailable', message: /选择其他 Gemini 模型/,
   })
+  assert.equal(upstream.mock.callCount(), 1)
+})
+
+
+test('a chat without an explicit model never reaches the provider', async t => {
+  const headers = await loginHeaders()
+  const upstream = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected inference') })
+  const response = await send(headers, { messages: question.messages })
+  assert.equal(response.status, 400)
+  assert.equal((await response.json()).code, 'model_required')
+  assert.equal(upstream.mock.callCount(), 0)
 })
