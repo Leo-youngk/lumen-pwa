@@ -153,7 +153,9 @@ try {
   await wait(4000)
   report.answered = await evaluate('document.body.innerText.length > 120')
   report.contextRing = await evaluate('Boolean(document.querySelector(\'button[aria-label^="上下文"]\'))')
-  report.modelEntry = await evaluate('Boolean(document.querySelector(\'button[class*="truncate"]\')) && document.body.innerText.length > 0')
+  report.modelEntry = await evaluate('Boolean(document.querySelector(\'button[aria-label="选择模型"]\'))')
+  // The model selector must appear exactly once per screen.
+  report.modelEntryCount = await evaluate('document.querySelectorAll(\'button[aria-label="选择模型"]\').length')
   report.modelNameShown = await evaluate('document.body.innerText.includes("DeepSeek") || document.body.innerText.includes("deepseek")')
   await shot('03-chat')
 

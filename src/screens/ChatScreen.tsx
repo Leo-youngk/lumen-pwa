@@ -186,16 +186,19 @@ export function ChatScreen({
           onOpenDrawer()
         }} />}
         center={
-          <button
-            type="button"
-            onClick={onOpenModels}
-            aria-haspopup="dialog"
-            aria-label="选择模型"
-            className="inline-flex min-h-11 max-w-full items-center gap-1.5 rounded-full px-3 text-[14px] font-medium text-secondary active:bg-field"
-          >
-            <span className="min-w-0 truncate">{models.length ? modelLabel(active?.model || model) : '模型'}</span>
-            <Icon name="down" size={12} className="shrink-0" />
-          </button>
+          <div className="flex min-w-0 items-center gap-0.5">
+            <button
+              type="button"
+              onClick={onOpenModels}
+              aria-haspopup="dialog"
+              aria-label="选择模型"
+              className="inline-flex h-11 min-w-0 items-center gap-1.5 rounded-full px-2.5 text-[14px] font-medium text-secondary active:bg-field"
+            >
+              <span className="min-w-0 truncate">{models.length ? modelLabel(active?.model || model) : '模型'}</span>
+              <Icon name="down" size={12} className="shrink-0 text-quiet" />
+            </button>
+            <ContextLens quote={quote ?? undefined} draft={draft} />
+          </div>
         }
         trailing={active
           ? <NavIconButton icon="more" label="更多" onClick={onOpenOptions} />
@@ -386,20 +389,6 @@ export function ChatScreen({
         onAttach={onUpload}
         enterToSend={!touch && settings.enterToSend}
         placeholder={active?.book && !messages.length ? '向这本书提问…' : active ? '继续追问…' : '问点什么…'}
-        toolbar={
-          <>
-            <button
-              type="button"
-              onClick={onOpenModels}
-              className="inline-flex min-h-9 items-center gap-1 truncate rounded-full border border-edge px-2.5 text-[13px] text-secondary active:opacity-60"
-            >
-              <span className="min-w-0 truncate">{active ? modelLabel(active.model) : modelLabel(model)}</span>
-              <Icon name="down" size={11} className="shrink-0 text-quiet" />
-            </button>
-            <span className="flex-1" />
-            <ContextLens draft={draft} quote={quote ?? undefined} />
-          </>
-        }
       />
     </div>
   )
