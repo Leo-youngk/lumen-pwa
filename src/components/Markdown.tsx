@@ -1,5 +1,4 @@
-import { memo, useDeferredValue, useMemo, useRef, useState, type ReactNode } from 'react'
-import { fromMarkdown } from 'mdast-util-from-markdown'
+import { memo, useDeferredValue, useMemo, useState, type ReactNode } from 'react'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import remarkCjkFriendly from 'remark-cjk-friendly'
@@ -7,12 +6,54 @@ import { Streamdown, useIsCodeFenceIncomplete, type StreamdownProps } from 'stre
 import { CodeBlock } from './CodeBlock'
 import { MathBlock } from './Math'
 import { MathErrorBoundary } from './MathErrorBoundary'
+import { GenerativeBlock } from './GenerativeBlock'
+import { parseUiBlock } from '@/lib/generative'
 
-const remarkPlugins = [remarkCjkFriendly, remarkMath, [remarkGfm, { singleTilde: false }]] satisfies StreamdownProps['remarkPlugins']
+const remarkPlugins = [
+  remarkCjkFriendly,
+  remarkMath,
+  [remarkGfm, { singleTilde: false }],
+] satisfies StreamdownProps['remarkPlugins']
+
 const rehypePlugins: NonNullable<StreamdownProps['rehypePlugins']> = []
 
 function MarkdownPre({ children }: { children?: ReactNode }) {
   return <>{children}</>
+}
+
+/**
+ * A `lumen-ui` fence renders in place, inside the same Markdown tree as the
+ * surrounding prose. Splitting an answer into several Markdown instances used
+ * to lose list/quote context between segments and doubled the paragraph
+ * spacing; one tree with a custom block is both simpler and cheaper.
+ */
+function UiBlock({ body, incomplete }: { body: string; incomplete: boolean }) {
+  if (incomplete) {
+    return (
+      <div
+        role="status"
+        className="my-3 flex items-center gap-2 rounded-[12px] border border-dashed border-(--separator-strong) px-3 py-2.5 text-[12.5px] text-quiet"
+      >
+        <span className="size-2.5 animate-pulse rounded-full bg-(--separator-strong)" />
+        正在生成组件…
+      </div>
+    )
+  }
+  const envelope = parseUiBlock(body)
+  if (!envelope) {
+    // Invalid or oversized payloads degrade to a short note. The raw JSON is
+    // never rendered: it is not readable and it is not the answer.
+    return (
+      <p className="my-2 rounded-[10px] bg-field px-3 py-2 text-[12.5px] leading-relaxed text-quiet">
+        这一段交互内容未能通过校验，已省略。
+      </p>
+    )
+  }
+  return (
+    <div data-generative-block={envelope.type}>
+      <GenerativeBlock envelope={envelope} />
+    </div>
+  )
 }
 
 function MarkdownCode({ className, children }: React.ComponentProps<'code'>) {
@@ -23,6 +64,9 @@ function MarkdownCode({ className, children }: React.ComponentProps<'code'>) {
     return <MathBlock tex={text} display={classes.includes('math-display')} />
   }
   const language = /language-([\w+-]+)/.exec(className ?? '')?.[1]
+  if (language === 'lumen-ui') {
+    return <UiBlock body={text} incomplete={incomplete} />
+  }
   if (language || String(children ?? '').includes('\n')) {
     return <CodeBlock code={text} language={language ?? ''} streaming={incomplete} />
   }
@@ -30,27 +74,32 @@ function MarkdownCode({ className, children }: React.ComponentProps<'code'>) {
 }
 
 function MarkdownTable({ children }: { children?: ReactNode }) {
-  const tableRef = useRef<HTMLTableElement>(null)
   const [copyState, setCopyState] = useState('')
-  async function copy() {
-    const rows = Array.from(tableRef.current?.rows ?? [])
-    const tsv = rows.map(row => Array.from(row.cells, cell => cell.innerText.trim().replace(/[\t\n]+/g, ' ')).join('\t')).join('\n')
-    try {
-      await navigator.clipboard.writeText(tsv)
-      setCopyState('已复制')
-    } catch {
-      setCopyState('复制失败')
-    }
+  function copy(event: React.MouseEvent<HTMLButtonElement>) {
+    const table = event.currentTarget.closest('.lumen-table-wrap')?.querySelector('table')
+    const rows = Array.from(table?.rows ?? [])
+    const tsv = rows
+      .map(row => Array.from(row.cells, cell => cell.innerText.trim().replace(/[\t\n]+/g, ' ')).join('\t'))
+      .join('\n')
+    navigator.clipboard.writeText(tsv).then(
+      () => {
+        setCopyState('已复制')
+        window.setTimeout(() => setCopyState(''), 1500)
+      },
+      () => setCopyState('复制失败'),
+    )
   }
 
   return (
     <div className="lumen-table-wrap">
       <div className="lumen-table__bar">
-        <button type="button" onClick={() => void copy()} aria-label="复制表格" className="lumen-code__copy">
+        <button type="button" onClick={copy} aria-label="复制表格" className="lumen-code__copy">
           {copyState || '复制表格'}
         </button>
       </div>
-      <div className="lumen-table__scroll"><table ref={tableRef}>{children}</table></div>
+      <div className="lumen-table__scroll">
+        <table>{children}</table>
+      </div>
     </div>
   )
 }
@@ -115,54 +164,101 @@ const components = {
   li: 'li',
   blockquote: 'blockquote',
 } as StreamdownProps['components']
+
 const urlTransform: NonNullable<StreamdownProps['urlTransform']> = (url, key) =>
   (key === 'href' ? /^(https?:|mailto:|#)/i : /^https?:/i).test(url) ? url : ''
 
-/** Apply only to Markdown text outside code and link destinations. */
-function prepareMath(source: string): string {
+/**
+ * Normalise LaTeX delimiters that models emit but remark-math does not accept,
+ * and escape a leading `$` before a number so `$100 降到 $85` is never read as
+ * maths.
+ *
+ * This walks the string once. The previous version built a full mdast tree on
+ * every render just to find code ranges, which is O(n) tree allocation per
+ * streamed chunk — the single most expensive thing in the answer pipeline.
+ */
+export function prepareMath(source: string): string {
   if (!/\$|\\[[(]/.test(source)) return source
-  const replacements = /(^|\n)([ \t]{0,3})\$\$([^\n$]+?)\$\$[ \t]*(?=\n|$)|\\\[([\s\S]+?)\\\]|\\\(([^\n]+?)\\\)|(?<![\\$\w])\$\d+(?:[,.]\d+)*(?=$|[，。；、,:!?）]|[ \t]+[a-z\u3400-\u9fff]|[\u3400-\u9fff])/gim
-  if (!replacements.test(source)) return source
-  replacements.lastIndex = 0
 
-  const protectedRanges: { start: number; end: number }[] = []
-  function collect(node: ReturnType<typeof fromMarkdown> | ReturnType<typeof fromMarkdown>['children'][number]) {
-    if (node.type === 'code' || node.type === 'inlineCode' || node.type === 'link' || node.type === 'image' || node.type === 'definition' || node.type === 'html') {
-      const start = node.position?.start.offset
-      const end = node.position?.end.offset
-      if (start !== undefined && end !== undefined) protectedRanges.push({ start, end })
-    } else if ('children' in node) {
-      for (const child of node.children) collect(child as Parameters<typeof collect>[0])
+  const lines = source.split('\n')
+  const out: string[] = []
+  let fence: string | null = null
+
+  for (const line of lines) {
+    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
+    if (fenceMatch) {
+      const char = fenceMatch[1]![0]!
+      if (!fence) fence = char
+      else if (char === fence) fence = null
+      out.push(line)
+      continue
     }
+    if (fence) {
+      out.push(line)
+      continue
+    }
+    out.push(prepareMathLine(line))
   }
-  collect(fromMarkdown(source))
 
-  return source.replace(replacements, (match, lead, indent, display, bracket, inline, offset: number) => {
-    const start = offset + (lead?.length ?? 0)
-    if (protectedRanges.some(range => range.start < offset + match.length && range.end > start)) return match
-    if (display !== undefined) return `${lead}${indent}$$\n${indent}${display.trim()}\n${indent}$$`
-    if (bracket !== undefined) {
-      const line = source.lastIndexOf('\n', offset - 1) + 1
-      if (source.slice(line, offset).trim()) return `$${bracket.trim().replace(/\n/g, ' ')}$`
-      return `$$\n${bracket.trim()}\n$$`
-    }
-    if (inline !== undefined) return `$${inline.trim()}$`
-    return `\\${match}`
-  })
+  return out.join('\n').replace(/\\\[([\s\S]+?)\\\]/g, (_, body: string) => `$$\n${body.trim()}\n$$`)
 }
 
-export const Markdown = memo(function Markdown({ source, streaming }: { source: string; streaming: boolean }) {
+/** Only the parts of a line outside `inline code` are rewritten. */
+function prepareMathLine(line: string): string {
+  if (!/\$|\\[()]/.test(line)) return line
+  return line
+    .split(/(`+[^`]*`+)/g)
+    .map((part, index) => {
+      // Odd indexes are the code spans kept by the capture group.
+      if (index % 2 === 1) return part
+      return part
+        .replace(/\\\((.+?)\\\)/g, (_, body: string) => `$${body.trim()}$`)
+        // A lone `$$…$$` in the middle of a line is inline maths, not a block.
+        .replace(/\$\$([^\n$]+?)\$\$/g, (_, body: string) => `$${body.trim()}$`)
+        // `$100` at the start of a run is a price, not a formula opener.
+        .replace(/(^|[^\\$\w])\$(\d)/g, (_, lead: string, digit: string) => `${lead}\\$${digit}`)
+    })
+    .join('')
+}
+
+// The same string is often rendered twice in a row (setting a value, then a
+// re-render from a parent). Keep one entry so that is free.
+let cachedSource = ''
+let cachedPrepared = ''
+
+function preparedMath(source: string): string {
+  if (source === cachedSource) return cachedPrepared
+  const result = prepareMath(source)
+  cachedSource = source
+  cachedPrepared = result
+  return result
+}
+
+export const Markdown = memo(function Markdown({
+  source,
+  streaming,
+  paragraphSpacing,
+}: {
+  source: string
+  streaming: boolean
+  /** Extra space between blocks, in px. Comes from the reading settings. */
+  paragraphSpacing?: number
+}) {
   const deferred = useDeferredValue(source)
   const text = streaming ? deferred : source
-  const prepared = useMemo(() => prepareMath(text), [text])
+  const prepared = useMemo(() => preparedMath(text), [text])
   // Definitions and references must be available to all paragraphs of the message.
   const splitBlocks = !/^\s{0,3}\[[^\n\]]+\]:/m.test(prepared)
   return (
-    <div className="lumen-prose lumen-prose--chat">
+    <div
+      className="lumen-prose lumen-prose--chat"
+      style={paragraphSpacing ? { ['--prose-gap' as string]: `${paragraphSpacing}px` } : undefined}
+    >
       <MathErrorBoundary fallback={source}>
         <Streamdown
           mode={streaming && splitBlocks ? 'streaming' : 'static'}
           isAnimating={streaming}
+          parseIncompleteMarkdown
           normalizeHtmlIndentation={false}
           controls={false}
           components={components}

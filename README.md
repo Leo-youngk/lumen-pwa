@@ -4,7 +4,7 @@
 
 - **首页 / 对话 / 历史 / 设置 / 用量** 五个界面，移动优先，宽屏展开侧栏
 - **EPUB 本机导入** 后转为 Markdown，可按章提问，文件大小上限为 64 MB
-- **流式回答**，思考过程可折叠，未完成的回答可继续生成，Token 用量按设备统计
+- **流式渲染**，思考过程可折叠，未完成的回答可继续生成，Token 用量按设备统计
 - **四套配色**（浅色 / 深色 / 单色 / 米色），全部由 `@theme` 令牌驱动
 - **多模型服务**：每个服务单独保存地址与 Key，请求头按当前服务切换
 - **Living Answers**：模型用 `lumen-ui` 围栏块生成 12 种声明式组件，严格校验、失败回退文本
@@ -39,6 +39,8 @@ npm install
 node mock/server.mjs &   # mock API，监听 8787
 npm run dev              # http://localhost:4173
 npm run ui:lab           # 组件实验室（Lab 只在 dev 里出现）
+npm run markdown         # Markdown 排版回归（16 个用例，含流式回放）
+npm run bench            # 流式渲染基准（4× CPU 节流）
 ```
 
 登录令牌是 `local-test-only`（见 `mock/server.mjs` 顶部的 `MOCK_TOKEN`）。`vite.config.ts` 把 `/api` 代理到 8787。
@@ -48,7 +50,7 @@ npm run ui:lab           # 组件实验室（Lab 只在 dev 里出现）
 ```bash
 npm run typecheck        # tsc --noEmit
 npm test                 # 对话流、供应商协议、EPUB、存储、用量归一化、生成式 UI、工作区
-npm run test:live        # 真实模型检查（读 .dev.vars，会消耗真实 Token）
+npm run test:live        # 真实模型检查（读 .dev.vars，会消耗真实 Token，不在 npm test 内）
 npm run build            # 前端 → dist/
 node tools/build.mjs     # 完整产物 → built/worker.mjs + built/public/
 npm run smoke            # 无头 Chrome 走一遍真实交互，收集 console 错误
@@ -79,6 +81,30 @@ npx wrangler deploy
 - **弹层**基于原生 `<dialog>` + `showModal()`，焦点陷阱、ESC、遮罩交给浏览器。
 - **本地存储的键名是兼容契约**（见 `src/lib/store.ts` 顶部注释），改动会导致历史对话丢失。
 
+## 渲染与性能约定
+
+这些是实现约束，改动时不要绕过：
+
+| 项 | 约定 |
+| --- | --- |
+| 流式文本 | 存在 `state/streamStore.ts` 的外部 store，**不进 conversations 状态**。一个 chunk 只通知订阅它的那一条消息 |
+| 提交时机 | 请求结束时把最终文本一次写回 conversations，中间不写 |
+| 刷新节流 | 可见更新合并到 90ms 一次，不按帧刷（一条增长中的回答重渲染远超过一帧） |
+| Markdown | 一条消息一棵树。`lumen-ui` 块由 `MarkdownCode` 就地渲染，不切分、不重建第二个 Markdown 实例 |
+| 数学预处理 | `prepareMath` 单遍字符串扫描，每帧构建 mdast 树是曾经的性能坑 |
+| 加载占位 | 用骨架而不是原文；回显原文会让 `**bold**` 闪一下 |
+| 长会话 | 首屏只挂 60 条，更早的按需加载 |
+
+基准（`npm run bench`，4× CPU 节流，400 条消息）：
+
+| 场景 | p50 | p95 |
+| --- | --- | --- |
+| 1 条消息 · 400 字 | 16.7ms | 17.5ms |
+| 400 条消息 · 400 字 | 16.6ms | 18.6ms |
+| 400 条消息 · 1600 字 | 16.4ms | 18.6ms |
+
+16.5ms 是 rAF 的基线（等下一帧），也就是一次可见更新没有超出帧预算。消息数量对成本的影响是 0.99×。改造前同口径为 p50 59ms / p95 206ms。
+
 ## 数据与真实性约定
 
 这些是实现上的硬约束，不是建议：
@@ -94,6 +120,8 @@ npx wrangler deploy
 | 搜索 | 本地索引，异步分片构建，不调用模型 |
 
 新增的存储键：`lumen.providers.v1`、`lumen.provider.active.v1`、`lumen.metrics.v1`。`lumen-reading-v2` 升到 v2，新增 `notes` 与 `compacts` 两个 store；升级只新增 store，书籍与章节原样保留。
+
+上下文容量不再显示在顶栏。入口在对话的 `···` 菜单 → 上下文管理，以及设置里的同名项。
 
 ## 截图
 

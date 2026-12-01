@@ -31,6 +31,7 @@ import {
 } from '@/lib/metrics'
 import type { NoteCache } from '@/lib/readingCache'
 import { digestOf, usableSnapshot } from '@/lib/compact'
+import { endStream, pushStreamReasoning, pushStreamText, startStream } from '@/state/streamStore'
 import {
   DEFAULT_SETTINGS,
   KEYS,
@@ -541,26 +542,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
 
   /* --------------------------------------------------------------- stream */
 
-  const appendToAnswer = useCallback(
-    (conversationId: string, messageId: string, field: 'content' | 'reasoning', chunk: string) => {
-      setConversations(current =>
-        current.map(item =>
-          item.id !== conversationId
-            ? item
-            : {
-                ...item,
-                messages: item.messages.map(message =>
-                  message.id !== messageId
-                    ? message
-                    : { ...message, [field]: (message[field] ?? '') + chunk },
-                ),
-              },
-        ),
-      )
-    },
-    [],
-  )
-
   const run = useCallback(
     async (conversation: Conversation, user: Message, replaceId?: string, resume = false) => {
       if (abortRef.current) return
@@ -626,6 +607,9 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       let answerStarted = false
       let receivedAnswer = false
       let failureCode: string | undefined
+      // The answer text streams into an external store; the conversation is
+      // updated once, when the request ends.
+      startStream(answerId, continuing ? answer.content : '')
       const chat = async (body: Record<string, unknown>, signal: AbortSignal, streamAnswer: boolean) => {
         let report: UsageReport | null = null
         subrequests += 1
@@ -634,19 +618,26 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         let reasoning = ''
         let frame: number | undefined
         let flushTimer: number | undefined
+        let lastFlushAt = 0
         function flush() {
           if (frame !== undefined) cancelAnimationFrame(frame)
           window.clearTimeout(flushTimer)
           frame = undefined
           flushTimer = undefined
-          if (output) appendToAnswer(conversationId, answerId, 'content', output)
-          if (reasoning) appendToAnswer(conversationId, answerId, 'reasoning', reasoning)
+          lastFlushAt = performance.now()
+          if (output) pushStreamText(answerId, output)
+          if (reasoning) pushStreamReasoning(answerId, reasoning)
           output = ''
           reasoning = ''
         }
         function scheduleFlush() {
-          frame ??= requestAnimationFrame(flush)
-          flushTimer ??= window.setTimeout(flush, 200)
+          if (frame !== undefined || flushTimer !== undefined) return
+          // Re-rendering a growing answer costs far more than a frame, so
+          // chunks are coalesced into ~11 updates per second instead of one
+          // per animation frame. The first batch goes out immediately so the
+          // answer does not appear to stall.
+          const gap = lastFlushAt === 0 ? 0 : Math.max(0, 90 - (performance.now() - lastFlushAt))
+          flushTimer = window.setTimeout(flush, gap)
         }
         function appendText(text: string) {
           output += text
@@ -834,9 +825,18 @@ export function LumenProvider({ children }: { children: ReactNode }) {
           }
           await writeAnswer()
         }
+        // Commit the streamed text once, in a single update.
+        const final = endStream(answerId)
         setConversations(current => current.map(item => item.id !== conversationId ? item : {
           ...item,
-          messages: item.messages.map(message => message.id === answerId ? { ...message, incomplete: false } : message),
+          messages: item.messages.map(message => message.id === answerId
+            ? {
+                ...message,
+                content: final?.text ?? message.content,
+                reasoning: final?.reasoning || message.reasoning,
+                incomplete: false,
+              }
+            : message),
         }))
       } catch (failure) {
         const cause = failure instanceof Error && failure.cause instanceof ApiError ? failure.cause : failure
@@ -851,13 +851,24 @@ export function LumenProvider({ children }: { children: ReactNode }) {
               : receivedAnswer || continuing ? ' 已保留已生成的正文。' : ''),
           })
         }
+        const partial = endStream(answerId)
         setConversations(current => current.map(item => item.id !== conversationId ? item : {
           ...item,
           messages: previousAnswer && !continuing && (!previousAnswer.incomplete || !receivedAnswer)
             ? item.messages.map(message => message.id === answerId ? previousAnswer : message)
-            : item.messages.filter(message => message.id !== answerId || message.content.trim()),
+            : item.messages
+                .filter(message => message.id !== answerId || (partial?.text ?? message.content).trim())
+                .map(message => message.id === answerId
+                  ? {
+                      ...message,
+                      content: partial?.text ?? message.content,
+                      reasoning: partial?.reasoning || message.reasoning,
+                    }
+                  : message),
         }))
       } finally {
+        // Safety net: a canceled request can skip both branches above.
+        endStream(answerId)
         const status: RequestStatus = controller.signal.aborted
           ? 'canceled'
           : receivedAnswer
@@ -898,7 +909,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         setStreaming(false)
       }
     },
-    [appendToAnswer, models, requestHeaders],
+    [models, requestHeaders],
   )
 
   const send = useCallback(

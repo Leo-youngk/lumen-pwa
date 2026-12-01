@@ -9,6 +9,7 @@ import { Sheet } from '@/components/Sheet'
 import { useLumen } from '@/state/LumenContext'
 import { listSnapshots, planCompaction, type CompactSnapshot } from '@/lib/compact'
 import { estimateBreakdown } from '@/lib/contextPlan'
+import { useChatDraft } from '@/hooks/useChatDraft'
 
 const PART_LABELS: Record<string, string> = {
   system: '系统与协议',
@@ -24,15 +25,13 @@ const PART_LABELS: Record<string, string> = {
 export function ContextSheet({
   open,
   onClose,
-  quote,
-  draft,
 }: {
   open: boolean
   onClose: () => void
-  quote?: string
-  draft?: string
 }) {
   const { active, settings, models, activeProvider, generateCompact, confirmCompact, applyCompact } = useLumen()
+  // Read the live draft so the estimate matches what the composer would send.
+  const { text: draft, quote } = useChatDraft(active?.id ?? 'home')
   const [busy, setBusy] = useState(false)
   const [keepRecent, setKeepRecent] = useState(6)
   const [preview, setPreview] = useState<{ id: string; summary: string; before: number; after: number } | null>(null)

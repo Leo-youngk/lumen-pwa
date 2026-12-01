@@ -496,11 +496,14 @@
  */
 .lumen-prose {
   --prose-gap: 0.5em;
-  --prose-heading-scale: 0.35;
-
+  /* 1.15 puts h1 at 1.5× the body size, h2 at 1.368×, h3 at 1.184× — the
+     ratio the reading settings were designed around. */
+  --prose-heading-scale: 1;
   color: inherit;
-  word-break: break-word;
-  overflow-wrap: anywhere;
+  /* `break-word` rather than `anywhere`: `anywhere` shrinks the min-content
+     width, which is how tables and inline code get squeezed and numbers end up
+     split across lines. */
+  overflow-wrap: break-word;
 }
 
 /* Answer body */
@@ -514,7 +517,6 @@
 
 .lumen-prose p {
   margin: 0;
-  letter-spacing: 0.02em;
 }
 
 .lumen-prose p + p,
@@ -534,15 +536,16 @@
 }
 
 /* Headings inside an answer stay close to body size; the hierarchy is carried
-   by weight and a small step in size, not by doubling the type. */
+   by weight and a real step in size. 0.35 made h1 and h3 nearly the same as
+   the paragraph text, so structure was invisible at a glance. */
 .lumen-prose h1 {
   font-size: calc(1em * (1 + 0.5 * var(--prose-heading-scale)));
 }
 .lumen-prose h2 {
-  font-size: calc(1em * (1 + 0.35 * var(--prose-heading-scale)));
+  font-size: calc(1em * (1 + 0.32 * var(--prose-heading-scale)));
 }
 .lumen-prose h3 {
-  font-size: calc(1em * (1 + 0.2 * var(--prose-heading-scale)));
+  font-size: calc(1em * (1 + 0.16 * var(--prose-heading-scale)));
 }
 .lumen-prose :is(h4, h5, h6) {
   font-size: 1em;
@@ -562,9 +565,8 @@
 }
 
 .lumen-prose li {
-  margin: 0.28em 0;
+  margin: 0.3em 0;
   padding-left: 0.15em;
-  letter-spacing: 0.02em;
 }
 
 .lumen-prose li > p {

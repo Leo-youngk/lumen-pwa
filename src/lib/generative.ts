@@ -83,3 +83,27 @@ export function componentEnabled(settings: { generativeUiMode?: string; generati
   if (!settings || settings.generativeUiMode === 'text-only') return false
   return settings.generativeUiComponents?.[type] !== false
 }
+
+/**
+ * Parse the body of a `lumen-ui` fence. Returns null while the JSON is still
+ * arriving or when the payload fails validation.
+ */
+export function parseUiBlock(body: string): ValidatedBlockEnvelope | null {
+  if (!body.trim()) return null
+  try {
+    return validateEnvelope(JSON.parse(body))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Readable text for an answer: UI blocks become their declared fallback, so a
+ * copied answer never contains raw JSON.
+ */
+export function plainAnswerText(source: string): string {
+  return splitAnswerContent(source)
+    .map(segment => (segment.kind === 'markdown' ? segment.text : segment.envelope.fallback))
+    .join('\n\n')
+    .trim()
+}

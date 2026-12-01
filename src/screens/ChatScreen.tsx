@@ -7,7 +7,6 @@ import { useLumen } from '@/state/LumenContext'
 import { cn } from '@/lib/cn'
 import { useIsTouch } from '@/lib/viewport'
 import { useChatDraft } from '@/hooks/useChatDraft'
-import { ContextLens } from '@/components/ContextLens'
 
 function answerContainer(node: Node | null) {
   const element = node instanceof Element ? node : node?.parentElement
@@ -186,19 +185,16 @@ export function ChatScreen({
           onOpenDrawer()
         }} />}
         center={
-          <div className="flex min-w-0 items-center gap-0.5">
-            <button
-              type="button"
-              onClick={onOpenModels}
-              aria-haspopup="dialog"
-              aria-label="选择模型"
-              className="inline-flex h-11 min-w-0 items-center gap-1.5 rounded-full px-2.5 text-[14px] font-medium text-secondary active:bg-field"
-            >
-              <span className="min-w-0 truncate">{models.length ? modelLabel(active?.model || model) : '模型'}</span>
-              <Icon name="down" size={12} className="shrink-0 text-quiet" />
-            </button>
-            <ContextLens quote={quote ?? undefined} draft={draft} />
-          </div>
+          <button
+            type="button"
+            onClick={onOpenModels}
+            aria-haspopup="dialog"
+            aria-label="选择模型"
+            className="inline-flex h-11 max-w-full items-center gap-1.5 rounded-full px-2.5 text-[14px] font-medium text-secondary active:bg-field"
+          >
+            <span className="min-w-0 truncate">{models.length ? modelLabel(active?.model || model) : '模型'}</span>
+            <Icon name="down" size={12} className="shrink-0 text-quiet" />
+          </button>
         }
         trailing={active
           ? <NavIconButton icon="more" label="更多" onClick={onOpenOptions} />
@@ -245,6 +241,7 @@ export function ChatScreen({
                   compact={settings.compactMode}
                   fontSize={settings.fontSize}
                   lineHeight={settings.lineHeight}
+                  paragraphSpacing={settings.paragraphSpacing}
                   onRetry={index === messages.length - 1 && canRetry ? retry : undefined}
                   onContinue={index === messages.length - 1 && canRetry && canContinue && !error ? continueAnswer : undefined}
                   onBranch={index === messages.length - 1 ? () => { branchConversation(active!.id, message.id); onSent() } : undefined}

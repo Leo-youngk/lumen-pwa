@@ -152,27 +152,13 @@ try {
   })()`)
   await wait(4000)
   report.answered = await evaluate('document.body.innerText.length > 120')
-  report.contextRing = await evaluate('Boolean(document.querySelector(\'button[aria-label^="上下文"]\'))')
   report.modelEntry = await evaluate('Boolean(document.querySelector(\'button[aria-label="选择模型"]\'))')
   // The model selector must appear exactly once per screen.
   report.modelEntryCount = await evaluate('document.querySelectorAll(\'button[aria-label="选择模型"]\').length')
   report.modelNameShown = await evaluate('document.body.innerText.includes("DeepSeek") || document.body.innerText.includes("deepseek")')
   await shot('03-chat')
 
-  // Context sheet (lazily loaded).
-  await evaluate(`(() => {
-    const ring = document.querySelector('button[aria-label^="上下文"]')
-    if (ring) ring.click()
-    return Boolean(ring)
-  })()`)
-  await wait(1200)
-  report.contextSheet = await evaluate('document.body.innerText.includes("上下文管理")')
-  report.contextSheetCompaction = await evaluate('/手动\\s*compact/i.test(document.body.innerText)'
-    + ' && document.body.innerText.includes("保留最近轮次")')
-  await shot('04-context')
-  await evaluate('document.body.innerText.includes("上下文管理") && [...document.querySelectorAll("button")].find(b => b.getAttribute("aria-label") === "关闭")?.click()')
-  await wait(600)
-
+  // Context sheet is reachable from the options menu now, not the header.
   // Options → branch map (lazy route).
   await evaluate(`(() => {
     const more = document.querySelector('button[aria-label="更多"]')
@@ -181,6 +167,15 @@ try {
   })()`)
   await wait(600)
   report.optionsSheet = await evaluate('document.body.innerText.includes("对话选项")')
+  await clickText('上下文管理')
+  await wait(1200)
+  report.contextSheet = await evaluate('document.body.innerText.includes("上下文管理")')
+  report.contextSheetCompaction = await evaluate('document.body.innerText.toLowerCase().includes("手动 compact") && document.body.innerText.includes("保留最近轮次")')
+  await shot('04-context')
+  await evaluate('[...document.querySelectorAll("button[aria-label=关闭]")].pop()?.click()')
+  await wait(600)
+  await evaluate('document.querySelector("button[aria-label=更多]")?.click()')
+  await wait(600)
   await clickText('对话分支')
   await wait(1500)
   report.branchMap = await evaluate('document.body.innerText.includes("对话分支")')

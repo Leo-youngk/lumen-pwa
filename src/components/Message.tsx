@@ -1,24 +1,74 @@
-import { Suspense, lazy, memo, useEffect, useState } from 'react'
+import { Suspense, lazy, memo, useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import type { Message } from '@/lib/store'
+import { readStreamText, subscribeStream } from '@/state/streamStore'
 import { cn } from '@/lib/cn'
 import { Icon } from './Icon'
 import { TypingIndicator } from './TypingIndicator'
-import { AnswerOutline } from './AnswerOutline'
 
-/**
- * The Markdown pipeline, the UI-block parser and the twelve renderers are all
- * loaded the first time an answer is rendered. A cold start has no answers, so
- * none of it belongs in the shell bundle.
- */
-const AnswerContent = lazy(() =>
-  import('./AnswerContent').then(module => ({ default: module.AnswerContent })),
+/** Outline only appears under a long, finished answer. */
+const AnswerOutline = lazy(() =>
+  import('./AnswerOutline').then(module => ({ default: module.AnswerOutline })),
 )
 
 /**
- * The Markdown pipeline is
- * loaded the first time an answer is rendered. The home screen has no answers
- * and the sign-in screen has none either, so a cold start never pays for it.
+ * The Markdown pipeline and the twelve UI renderers load the first time an
+ * answer is rendered. A cold start has no answers, so none of it belongs in the
+ * shell bundle.
  */
+const Markdown = lazy(() =>
+  import('./Markdown').then(module => ({ default: module.Markdown })),
+)
+
+/**
+ * Live text for a message that is currently streaming.
+ *
+ * Only the streaming message subscribes, so a chunk does not re-render the list.
+ * Outside a stream this returns null and the committed text is used instead.
+ */
+function useStreamingText(id: string, streaming: boolean): string | null {
+  const subscribe = useCallback(
+    (listener: () => void) => (streaming ? subscribeStream(id, listener) : () => {}),
+    [id, streaming],
+  )
+  const snapshot = useCallback(
+    () => (streaming ? readStreamText(id) : null),
+    [id, streaming],
+  )
+  return useSyncExternalStore(subscribe, snapshot, snapshot)
+}
+
+/** Reasoning streams alongside the answer, under its own store key. */
+export function useReasoningText(id: string, streaming: boolean): string | null {
+  const subscribe = useCallback(
+    (listener: () => void) => (streaming ? subscribeStream(`${id}:reasoning`, listener) : () => {}),
+    [id, streaming],
+  )
+  const snapshot = useCallback(
+    () => (streaming ? readStreamText(`${id}:reasoning`) : null),
+    [id, streaming],
+  )
+  return useSyncExternalStore(subscribe, snapshot, snapshot)
+}
+
+/**
+ * Load-in placeholder.
+ *
+ * It must not echo the raw source: showing the unparsed text for even one frame
+ * is exactly what makes `**bold**` flash on screen.
+ */
+function AnswerSkeleton({ lines = 3 }: { lines?: number }) {
+  return (
+    <div className="space-y-2 py-0.5" aria-hidden="true">
+      {Array.from({ length: lines }, (_, index) => (
+        <div
+          key={index}
+          className="h-[0.85em] animate-pulse rounded bg-(--separator)"
+          style={{ width: index === lines - 1 ? '62%' : '100%', animationDelay: `${index * 90}ms` }}
+        />
+      ))}
+    </div>
+  )
+}
 
 export const UserBubble = memo(function UserBubble({ message }: { message: Message }) {
   return (
@@ -46,6 +96,7 @@ export const AssistantBubble = memo(function AssistantBubble({
   compact,
   fontSize,
   lineHeight,
+  paragraphSpacing,
   onRetry,
   onContinue,
   onBranch,
@@ -55,6 +106,7 @@ export const AssistantBubble = memo(function AssistantBubble({
   compact: boolean
   fontSize: number
   lineHeight: number
+  paragraphSpacing?: number
   onRetry?: () => void
   onContinue?: () => void
   onBranch?: () => void
@@ -62,8 +114,13 @@ export const AssistantBubble = memo(function AssistantBubble({
   const [showReasoning, setShowReasoning] = useState(false)
   const [copyStatus, setCopyStatus] = useState<'idle' | 'done' | 'error'>('idle')
   const [speaking, setSpeaking] = useState(false)
-  const hasReasoning = Boolean(message.reasoning?.trim())
-  const empty = !message.content.trim()
+  // Streaming text lives outside state; only this message subscribes to it.
+  const live = useStreamingText(message.id, streaming)
+  const content = live ?? message.content
+  const liveReasoning = useReasoningText(message.id, streaming && showReasoning)
+  const reasoningText = liveReasoning ?? message.reasoning ?? ''
+  const hasReasoning = Boolean(reasoningText.trim())
+  const empty = !content.trim()
 
   useEffect(() => {
     if (copyStatus !== 'done') return
@@ -78,21 +135,24 @@ export const AssistantBubble = memo(function AssistantBubble({
 
   async function copyAnswer() {
     try {
-      await navigator.clipboard.writeText(message.content)
+      // Copy readable text: a UI block becomes its fallback, never raw JSON.
+      const { plainAnswerText } = await import('@/lib/generative')
+      await navigator.clipboard.writeText(plainAnswerText(content))
       setCopyStatus('done')
     } catch {
       setCopyStatus('error')
     }
   }
 
-  function speak() {
+  async function speak() {
     if (!('speechSynthesis' in window)) return
     if (speaking) {
       window.speechSynthesis.cancel()
       setSpeaking(false)
       return
     }
-    const text = plainText(message.content)
+    const { plainAnswerText } = await import('@/lib/generative')
+    const text = plainText(plainAnswerText(content))
     if (!text) return
     const utterance = new SpeechSynthesisUtterance(text)
     utterance.lang = 'zh-CN'
@@ -116,8 +176,12 @@ export const AssistantBubble = memo(function AssistantBubble({
             {showReasoning ? '收起思考' : '思考过程'}
           </button>
           {showReasoning ? (
-            <div className="mt-1 border-l border-(--separator-strong) pl-2.5 text-[13px] leading-[1.7] whitespace-pre-wrap text-quiet">
-              {message.reasoning}
+            <div className="mt-1 border-l border-(--separator-strong) pl-2.5 text-[13px] leading-[1.7] text-quiet">
+              {/* Reasoning is model output too; rendering it as Markdown keeps
+                  `**emphasis**` from showing up as literal asterisks. */}
+              <Suspense fallback={<div className="whitespace-pre-wrap">{message.reasoning}</div>}>
+                <Markdown source={reasoningText} streaming={streaming} paragraphSpacing={8} />
+              </Suspense>
             </div>
           ) : null}
         </div>
@@ -127,11 +191,13 @@ export const AssistantBubble = memo(function AssistantBubble({
         <TypingIndicator />
       ) : (
         <div data-assistant-answer="" data-message-id={message.id} className="select-text text-ink" style={{ fontSize: `${fontSize}px`, lineHeight }}>
-          {!streaming ? <AnswerOutline source={message.content} messageId={message.id} /> : null}
-          {/* Plain text is shown while the chunk loads, so a resumed
-              conversation paints immediately instead of flashing blank. */}
-          <Suspense fallback={<RawText text={message.content} />}>
-            <AnswerContent source={message.content} streaming={streaming} />
+          {!streaming ? (
+            <Suspense fallback={null}>
+              <AnswerOutline source={content} messageId={message.id} />
+            </Suspense>
+          ) : null}
+          <Suspense fallback={<AnswerSkeleton />}>
+            <Markdown source={content} streaming={streaming} paragraphSpacing={paragraphSpacing} />
           </Suspense>
           {streaming ? (
             <span
@@ -176,11 +242,6 @@ export const AssistantBubble = memo(function AssistantBubble({
     </div>
   )
 })
-
-/** Pre-Markdown fallback: preserves line breaks, nothing else. */
-function RawText({ text }: { text: string }) {
-  return <div className="whitespace-pre-wrap">{text}</div>
-}
 
 /** Icon-only action under an answer, matching the assistant-app convention. */
 function MessageAction({

@@ -1,8 +1,8 @@
 import { Activity, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { ChatScreen } from '@/screens/ChatScreen'
-import { ModelSheet, ScopeSheet } from '@/screens/ModelSheet'
 import { SignInScreen } from '@/screens/SignInScreen'
 import { Sheet } from '@/components/Sheet'
+import { ContextSheet } from '@/components/ContextSheet'
 import { SideDrawer } from '@/components/SideDrawer'
 import { List, Row } from '@/components/List'
 import { Icon } from '@/components/Icon'
@@ -19,6 +19,8 @@ const HistoryScreen = lazy(() => import('@/screens/HistoryScreen').then(m => ({ 
 const SettingsScreen = lazy(() => import('@/screens/SettingsScreen').then(m => ({ default: m.SettingsScreen })))
 const UsageScreen = lazy(() => import('@/screens/UsageScreen').then(m => ({ default: m.UsageScreen })))
 const BranchMap = lazy(() => import('@/screens/BranchMap').then(m => ({ default: m.BranchMap })))
+const ModelSheet = lazy(() => import('@/screens/ModelSheet').then(m => ({ default: m.ModelSheet })))
+const ScopeSheet = lazy(() => import('@/screens/ModelSheet').then(m => ({ default: m.ScopeSheet })))
 
 /** Count direct branches of a conversation before it is deleted. */
 function branchDependents(conversations: Conversation[], id: string): number {
@@ -42,6 +44,7 @@ export function App() {
   const [scope, setScope] = useState(false)
   const [options, setOptions] = useState(false)
   const [branches, setBranches] = useState(false)
+  const [contextOpen, setContextOpen] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string; dependents: number } | null>(null)
   const [jumpTarget, setJumpTarget] = useState<{ conversationId: string; messageId: string } | null>(null)
   const [importStatus, setImportStatus] = useState('')
@@ -208,8 +211,11 @@ export function App() {
         </main>
       </div>
 
-      <ModelSheet open={models} onClose={() => setModels(false)} />
-      <ScopeSheet open={scope} onClose={() => setScope(false)} />
+      <Suspense fallback={null}>
+        <ModelSheet open={models} onClose={() => setModels(false)} />
+        <ScopeSheet open={scope} onClose={() => setScope(false)} />
+      </Suspense>
+      <ContextSheet open={contextOpen} onClose={() => setContextOpen(false)} />
       <BranchMap open={branches} onClose={() => setBranches(false)} focusId={activeId ?? null} />
       <Sheet open={Boolean(pendingDelete)} title="删除对话" onClose={() => setPendingDelete(null)}>
         <div className="space-y-3 pb-2">
@@ -283,6 +289,16 @@ export function App() {
                 label="对话分支"
                 onClick={() => {
                   setBranches(true)
+                  setOptions(false)
+                }}
+              />
+            ) : null}
+            {active ? (
+              <Row
+                icon="usage"
+                label="上下文管理"
+                onClick={() => {
+                  setContextOpen(true)
                   setOptions(false)
                 }}
               />
