@@ -65,6 +65,7 @@ interface LumenContextValue {
   openConversation: (id: string | null) => void
   startConversation: (seed: Partial<Conversation>, open: boolean) => void
   updateConversation: (id: string, patch: Partial<Conversation>) => void
+  branchConversation: (sourceId: string, messageId: string) => string | null
   deleteConversation: (id: string) => void
   togglePin: (id: string) => void
   clearAll: () => void
@@ -320,6 +321,24 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       current.map(item => (item.id === id ? { ...item, ...patch, updatedAt: Date.now() } : item)),
     )
   }, [])
+
+  const branchConversation = useCallback((sourceId: string, messageId: string) => {
+    const source = conversationsRef.current.find(item => item.id === sourceId)
+    if (!source) return null
+    const index = source.messages.findIndex(message => message.id === messageId)
+    if (index < 0) return null
+    const prefix = source.messages.slice(0, index + 1)
+    const branch = makeConversation({
+      title: `${source.title} · 分支`,
+      model: source.model,
+      messages: prefix.map(message => ({ ...message, id: newId() })),
+      book: source.book,
+      branchOrigin: { conversationId: sourceId, messageId },
+    }, modelRef.current)
+    setConversations(current => [branch, ...current])
+    openConversation(branch.id)
+    return branch.id
+  }, [openConversation])
 
   const deleteConversation = useCallback((id: string) => {
     if (streamingId === id) abortRef.current?.abort()
@@ -696,6 +715,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     openConversation,
     startConversation,
     updateConversation,
+    branchConversation,
     deleteConversation,
     togglePin,
     clearAll,

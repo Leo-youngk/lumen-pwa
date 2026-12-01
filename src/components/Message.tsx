@@ -1,17 +1,15 @@
-import { Suspense, lazy, memo, useEffect, useState } from 'react'
+import { Suspense, memo, useEffect, useState } from 'react'
 import type { Message } from '@/lib/store'
 import { cn } from '@/lib/cn'
 import { Icon } from './Icon'
 import { TypingIndicator } from './TypingIndicator'
+import { AnswerContent } from './AnswerContent'
 
 /**
  * The Markdown pipeline is
  * loaded the first time an answer is rendered. The home screen has no answers
  * and the sign-in screen has none either, so a cold start never pays for it.
  */
-const Markdown = lazy(() =>
-  import('./Markdown').then(module => ({ default: module.Markdown })),
-)
 
 export const UserBubble = memo(function UserBubble({ message }: { message: Message }) {
   return (
@@ -41,6 +39,7 @@ export const AssistantBubble = memo(function AssistantBubble({
   lineHeight,
   onRetry,
   onContinue,
+  onBranch,
 }: {
   message: Message
   streaming: boolean
@@ -49,6 +48,7 @@ export const AssistantBubble = memo(function AssistantBubble({
   lineHeight: number
   onRetry?: () => void
   onContinue?: () => void
+  onBranch?: () => void
 }) {
   const [showReasoning, setShowReasoning] = useState(false)
   const [copyStatus, setCopyStatus] = useState<'idle' | 'done' | 'error'>('idle')
@@ -121,7 +121,7 @@ export const AssistantBubble = memo(function AssistantBubble({
           {/* Plain text is shown while the chunk loads, so a resumed
               conversation paints immediately instead of flashing blank. */}
           <Suspense fallback={<RawText text={message.content} />}>
-            <Markdown source={message.content} streaming={streaming} />
+            <AnswerContent source={message.content} streaming={streaming} />
           </Suspense>
           {streaming ? (
             <span
@@ -144,6 +144,11 @@ export const AssistantBubble = memo(function AssistantBubble({
           {onContinue ? (
             <button type="button" onClick={onContinue} className="min-h-9 rounded-full px-2 text-[13px] text-brand-ink active:opacity-60">
               继续生成
+            </button>
+          ) : null}
+          {onBranch ? (
+            <button type="button" onClick={onBranch} className="min-h-9 rounded-full px-2 text-[13px] text-brand-ink active:opacity-60">
+              分支
             </button>
           ) : null}
           <MessageAction

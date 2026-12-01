@@ -104,6 +104,28 @@ export function SettingsScreen({
               />
             </List>
 
+            <List header="生成式界面" footer="智能选择只在图表、关系、参数探索等场景生成组件；纯文本模式不注入组件目录。">
+              <Row
+                icon="sliders"
+                label="显示模式"
+                value={settings.generativeUiMode === 'text-only' ? '纯文本' : settings.generativeUiMode === 'visual-first' ? '优先可视化' : '智能选择'}
+                onClick={() => {
+                  const next = settings.generativeUiMode === 'auto' ? 'visual-first' : settings.generativeUiMode === 'visual-first' ? 'text-only' : 'auto'
+                  updateSettings({ generativeUiMode: next })
+                }}
+              />
+              {['lineChart','barChart','composition','simulator','relationshipGraph','timeline','comparisonTable','quiz','choice','flowchart','checklist','flashcards'].map(name => (
+                <ToggleRow
+                  key={name}
+                  label={name}
+                  checked={settings.generativeUiComponents?.[name] !== false}
+                  onChange={value => updateSettings({
+                    generativeUiComponents: { ...(settings.generativeUiComponents ?? {}), [name]: value },
+                  })}
+                />
+              ))}
+            </List>
+
             <List
               header="用量"
               footer={
