@@ -73,16 +73,43 @@ function MarkdownLink({ href, children, id, ...props }: React.ComponentProps<'a'
   )
 }
 
+/** Plain text of a React subtree, used to tag headings for the outline. */
+function headingText(children: ReactNode): string {
+  if (children === null || children === undefined || typeof children === 'boolean') return ''
+  if (typeof children === 'string' || typeof children === 'number') return String(children)
+  if (Array.isArray(children)) return children.map(headingText).join('')
+  if (typeof children === 'object' && 'props' in children) {
+    return headingText((children as { props?: { children?: ReactNode } }).props?.children)
+  }
+  return ''
+}
+
+/**
+ * Headings carry their text so the outline can find them without relying on
+ * generated ids staying in sync while a reply is still streaming.
+ */
+function makeHeading(level: 1 | 2 | 3 | 4 | 5 | 6) {
+  const Tag = `h${level}` as const
+  return function Heading({ children }: { children?: ReactNode }) {
+    return <Tag data-lumen-heading={headingText(children)}>{children}</Tag>
+  }
+}
+
+const Heading1 = makeHeading(1)
+const Heading2 = makeHeading(2)
+const Heading3 = makeHeading(3)
+const Heading4 = makeHeading(4)
+
 const components = {
   pre: MarkdownPre,
   code: MarkdownCode,
   table: MarkdownTable,
   a: MarkdownLink,
   strong: 'strong',
-  h1: 'h1',
-  h2: 'h2',
-  h3: 'h3',
-  h4: 'h4',
+  h1: Heading1,
+  h2: Heading2,
+  h3: Heading3,
+  h4: Heading4,
   ul: 'ul',
   ol: 'ol',
   li: 'li',

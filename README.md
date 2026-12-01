@@ -2,23 +2,30 @@
 
 本地优先的个人 AI 对话与 EPUB 阅读工作台。前端是 iOS 质感的 PWA，后端是 Cloudflare Worker。
 
-- **首页 / 对话 / 历史 / 设置** 四个界面，移动优先，宽屏展开侧栏
+- **首页 / 对话 / 历史 / 设置 / 用量** 五个界面，移动优先，宽屏展开侧栏
 - **EPUB 本机导入** 后转为 Markdown，可按章提问，文件大小上限为 64 MB
 - **流式回答**，思考过程可折叠，未完成的回答可继续生成，Token 用量按设备统计
-- **四套配色**（浅色 / 深色 / 单色 / 米色）
+- **四套配色**（浅色 / 深色 / 单色 / 米色），全部由 `@theme` 令牌驱动
+- **多模型服务**：每个服务单独保存地址与 Key，请求头按当前服务切换
+- **Living Answers**：模型用 `lumen-ui` 围栏块生成 12 种声明式组件，严格校验、失败回退文本
+- **Context Lens 与手动 Compact**：容量分段估算、可预览可撤销的历史压缩
+- **阅读笔记持久缓存**：按内容/范围/模型/问题哈希缓存 7 天，相同批次不重复付费
+- **对话分支**：从任意消息分叉，分支有独立历史，父会话不被覆盖
 - 对话与设置存在本地，可选与 Worker 的 KV 同步
 
 ## 目录
 
 ```
 src/
-  components/     Sheet、Composer、列表行、导航栏、消息渲染
-  screens/        首页、对话、历史、设置、登录、两个弹层
-  state/          LumenContext：会话、模型、流式、用量
-  lib/            API 客户端、本地存储、视口与主题
+  components/     Sheet、Composer、消息渲染、Context Lens、生成式组件
+  screens/        首页、对话、历史、设置、用量、登录、模型/服务/范围/分支弹层
+  state/          LumenContext：会话、模型服务、流式、用量、索引
+  lib/            API 客户端、本地存储、供应商档案、用量、缓存、搜索、大纲
   styles/         Tailwind 主题与设计令牌
+lab/              组件实验室（仅 dev，不进生产 bundle）
 worker/           Cloudflare Worker：API、EPUB 解析、模型供应商适配
   index.mjs       当前维护的 API 入口
+  provider.mjs    三协议适配、模型目录、用量归一化
 base/             原生产版本的恢复快照，仅供历史参考
 mock/             本地 mock API，供前端独立开发
 tools/build.mjs   产出 built/（Worker bundle + 静态资源）
@@ -31,6 +38,7 @@ public/           PWA 图标、manifest、service worker
 npm install
 node mock/server.mjs &   # mock API，监听 8787
 npm run dev              # http://localhost:4173
+npm run ui:lab           # 组件实验室（Lab 只在 dev 里出现）
 ```
 
 登录令牌是 `local-test-only`（见 `mock/server.mjs` 顶部的 `MOCK_TOKEN`）。`vite.config.ts` 把 `/api` 代理到 8787。
@@ -39,10 +47,14 @@ npm run dev              # http://localhost:4173
 
 ```bash
 npm run typecheck        # tsc --noEmit
-npm test                 # 对话流、供应商协议、EPUB 与存储恢复回归
+npm test                 # 对话流、供应商协议、EPUB、存储、用量归一化、生成式 UI、工作区
+npm run test:live        # 真实模型检查（读 .dev.vars，会消耗真实 Token）
 npm run build            # 前端 → dist/
 node tools/build.mjs     # 完整产物 → built/worker.mjs + built/public/
+npm run smoke            # 无头 Chrome 走一遍真实交互，收集 console 错误
 ```
+
+`npm run test:live` 默认关闭：没有 `OPENCODE_GO_API_KEY` 时整组跳过，不会伪造通过。
 
 ## 部署到 Cloudflare
 
@@ -66,6 +78,22 @@ npx wrangler deploy
 - **安全区只在 `.app-frame` 上计算一次**，面板内部不再叠加。
 - **弹层**基于原生 `<dialog>` + `showModal()`，焦点陷阱、ESC、遮罩交给浏览器。
 - **本地存储的键名是兼容契约**（见 `src/lib/store.ts` 顶部注释），改动会导致历史对话丢失。
+
+## 数据与真实性约定
+
+这些是实现上的硬约束，不是建议：
+
+| 项 | 约定 |
+| --- | --- |
+| 用量 | 供应商没上报就是 `未知`，不补 0；输入总量按协议语义归一化（OpenAI 的 cached 已含在 prompt 里，Anthropic 的缓存读写要相加） |
+| 缓存 | Prompt 缓存与本地阅读笔记分别统计，命中率只算同时有分子分母的请求 |
+| 上下文 | 单一 planner 同时驱动圆环与真实请求；模型上限未知时不显示百分比 |
+| Compact | 只移动指针，不删改历史；原文摘要变了快照即失效 |
+| 分支 | 新会话 + 新消息 ID，只继承分叉点之前的消息 |
+| 生成式 UI | 模型只输出声明式 JSON；禁止 HTML/JS/CSS/URL/`__proto__`，失败回退文本，单块 32 KiB、单答 8 块 |
+| 搜索 | 本地索引，异步分片构建，不调用模型 |
+
+新增的存储键：`lumen.providers.v1`、`lumen.provider.active.v1`、`lumen.metrics.v1`。`lumen-reading-v2` 升到 v2，新增 `notes` 与 `compacts` 两个 store；升级只新增 store，书籍与章节原样保留。
 
 ## 截图
 

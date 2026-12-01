@@ -50,18 +50,47 @@ export function providerSessionHeaders(baseUrl, sessionId) {
   return { 'x-opencode-session': `ses_${id}`, 'User-Agent': 'Lumen-PWA/1.0' }
 }
 
-export function parseProviderUsage(event, seen) {
+export function parseProviderUsage(event, seen, endpoint) {
   const usage = event.response?.usage ?? event.message?.usage ?? event.usage
   if (!usage || typeof usage !== 'object') return seen
-  const input = numeric(usage.input_tokens ?? usage.prompt_tokens)
-  const output = numeric(usage.output_tokens ?? usage.completion_tokens)
-  const total = numeric(usage.total_tokens)
-  if (input === undefined && output === undefined && total === undefined) return seen
-  const cached = (numeric(usage.cache_read_input_tokens) ?? 0) + (numeric(usage.cache_creation_input_tokens) ?? 0)
+  const anthropic = endpoint === '/messages'
+  const responses = endpoint === '/responses'
+
+  const promptTokens = numeric(usage.prompt_tokens)
+  const inputTokens = numeric(usage.input_tokens)
+  const completionTokens = numeric(usage.completion_tokens)
+  const outputTokens = numeric(usage.output_tokens)
+  const totalTokens = numeric(usage.total_tokens)
+  if (promptTokens === undefined && inputTokens === undefined && completionTokens === undefined
+    && outputTokens === undefined && totalTokens === undefined) return seen
+
+  const cacheReadField = numeric(usage.cache_read_input_tokens)
+    ?? numeric(usage.prompt_tokens_details?.cached_tokens)
+    ?? numeric(usage.input_tokens_details?.cached_tokens)
+  const cacheWriteField = numeric(usage.cache_creation_input_tokens)
+    ?? numeric(usage.cache_write_input_tokens)
+  const reasoning = numeric(usage.completion_tokens_details?.reasoning_tokens)
+    ?? numeric(usage.output_tokens_details?.reasoning_tokens)
+    ?? numeric(usage.opencode?.tokens?.reasoning)
+
+  // Anthropic reports uncached input separately from cache reads and writes, so
+  // a logical input total has to add them. OpenAI already includes cached tokens
+  // inside prompt_tokens; adding them again would double count.
+  const inputTotal = anthropic
+    ? (inputTokens === undefined ? undefined : inputTokens + (cacheReadField ?? 0) + (cacheWriteField ?? 0))
+    : (promptTokens ?? inputTokens)
+  const outputTotal = completionTokens ?? outputTokens
+
   return {
-    input: input === undefined ? seen?.input : input + cached,
-    output: output ?? seen?.output,
-    total: total ?? seen?.total,
+    input: inputTotal ?? seen?.input,
+    output: outputTotal ?? seen?.output,
+    total: totalTokens
+      ?? (inputTotal !== undefined && outputTotal !== undefined ? inputTotal + outputTotal : seen?.total),
+    cacheReadInput: cacheReadField ?? seen?.cacheReadInput,
+    cacheWriteInput: cacheWriteField ?? seen?.cacheWriteInput,
+    reasoningOutput: reasoning ?? seen?.reasoningOutput,
+    source: anthropic ? 'messages.usage' : responses ? 'responses.usage' : 'chat-completions.usage',
+    reported: true,
   }
 }
 
@@ -71,5 +100,16 @@ export function usageEvent(usage) {
   if (!usage) return null
   const input = usage.input ?? 0
   const output = usage.output ?? 0
-  return { type: 'usage', input, output, total: usage.total ?? input + output }
+  return {
+    type: 'usage',
+    input,
+    output,
+    total: usage.total ?? input + output,
+    // Extra fields are additive: an older client that only reads input/output/
+    // total keeps working, a newer one can separate cache and reasoning tokens.
+    ...typeof usage.cacheReadInput === 'number' ? { cacheReadInput: usage.cacheReadInput } : {},
+    ...typeof usage.cacheWriteInput === 'number' ? { cacheWriteInput: usage.cacheWriteInput } : {},
+    ...typeof usage.reasoningOutput === 'number' ? { reasoningOutput: usage.reasoningOutput } : {},
+    ...usage.source ? { source: usage.source } : {},
+  }
 }

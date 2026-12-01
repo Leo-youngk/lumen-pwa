@@ -1,9 +1,18 @@
-import { Suspense, memo, useEffect, useState } from 'react'
+import { Suspense, lazy, memo, useEffect, useState } from 'react'
 import type { Message } from '@/lib/store'
 import { cn } from '@/lib/cn'
 import { Icon } from './Icon'
 import { TypingIndicator } from './TypingIndicator'
-import { AnswerContent } from './AnswerContent'
+import { AnswerOutline } from './AnswerOutline'
+
+/**
+ * The Markdown pipeline, the UI-block parser and the twelve renderers are all
+ * loaded the first time an answer is rendered. A cold start has no answers, so
+ * none of it belongs in the shell bundle.
+ */
+const AnswerContent = lazy(() =>
+  import('./AnswerContent').then(module => ({ default: module.AnswerContent })),
+)
 
 /**
  * The Markdown pipeline is
@@ -117,7 +126,8 @@ export const AssistantBubble = memo(function AssistantBubble({
       {empty && streaming ? (
         <TypingIndicator />
       ) : (
-        <div data-assistant-answer="" className="select-text text-ink" style={{ fontSize: `${fontSize}px`, lineHeight }}>
+        <div data-assistant-answer="" data-message-id={message.id} className="select-text text-ink" style={{ fontSize: `${fontSize}px`, lineHeight }}>
+          {!streaming ? <AnswerOutline source={message.content} messageId={message.id} /> : null}
           {/* Plain text is shown while the chunk loads, so a resumed
               conversation paints immediately instead of flashing blank. */}
           <Suspense fallback={<RawText text={message.content} />}>

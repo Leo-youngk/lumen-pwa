@@ -308,9 +308,13 @@ export function recordUsage(report: UsageReport | null): UsageState {
  * can exceed the 4 MiB string limit that localStorage enforces.
  */
 const DB_NAME = 'lumen-reading-v2'
-const DB_VERSION = 1
+const DB_VERSION = 2
 const BOOK_STORE = 'books'
 const CHAPTER_STORE = 'chapters'
+/** Reading-note cache, keyed by a canonical hash. Never stores book text. */
+export const NOTE_STORE = 'notes'
+/** Approved compaction snapshots. Original history is never rewritten. */
+export const COMPACT_STORE = 'compacts'
 
 interface StoredBook {
   id: string
@@ -323,7 +327,7 @@ interface StoredChapters {
 
 let dbPromise: Promise<IDBDatabase> | null = null
 
-function openDb(): Promise<IDBDatabase> {
+export function openDb(): Promise<IDBDatabase> {
   dbPromise ??= new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION)
     request.onupgradeneeded = () => {
@@ -334,6 +338,14 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(CHAPTER_STORE)) {
         db.createObjectStore(CHAPTER_STORE, { keyPath: 'id' })
+      }
+      // Added in v2. An existing v1 database keeps its books and chapters; the
+      // upgrade only adds stores, so nothing needs to be copied or migrated.
+      if (!db.objectStoreNames.contains(NOTE_STORE)) {
+        db.createObjectStore(NOTE_STORE, { keyPath: 'key' })
+      }
+      if (!db.objectStoreNames.contains(COMPACT_STORE)) {
+        db.createObjectStore(COMPACT_STORE, { keyPath: 'id' })
       }
     }
     request.onsuccess = () => {
@@ -362,6 +374,8 @@ function tx<T>(
     transaction.onabort = () => reject(transaction.error ?? request.error)
   })
 }
+
+export { tx as indexedTx }
 
 export async function putBook(meta: BookRecord, chapters: Chapter[]): Promise<void> {
   const db = await openDb()

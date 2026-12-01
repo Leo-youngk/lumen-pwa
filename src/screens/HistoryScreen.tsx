@@ -1,18 +1,32 @@
-import { useMemo } from 'react'
-import { Tile } from '@/components/Icon'
+import { useDeferredValue, useEffect, useMemo, useState } from 'react'
+import { Icon, Tile } from '@/components/Icon'
 import { NavigationBar } from '@/components/NavigationBar'
 import { groupByDay } from '@/lib/time'
 import { isPinned, sortConversations } from '@/lib/store'
 import { useLumen } from '@/state/LumenContext'
+import { search as runSearch, type SearchIndex } from '@/lib/search'
 import { cn } from '@/lib/cn'
 
-export function HistoryScreen({ onBack, onOpen, onNew }: {
+export function HistoryScreen({ onBack, onOpen, onNew, onJump }: {
   onBack: () => void
-  onOpen: (id: string) => void
+  onOpen: (id: string, messageId?: string | null) => void
   onNew: () => void
+  onJump?: (conversationId: string, messageId: string | null) => void
 }) {
-  const { conversations } = useLumen()
+  const { conversations, searchIndex: searchIndexRef, searchStatus, buildSearchIndex } = useLumen()
+  const [query, setQuery] = useState('')
+  const deferred = useDeferredValue(query.trim())
   const groups = useMemo(() => groupByDay(sortConversations(conversations)), [conversations])
+
+  // Build the index the first time someone actually searches, not on mount.
+  useEffect(() => {
+    if (deferred && searchStatus === 'idle') buildSearchIndex()
+  }, [deferred, searchStatus, buildSearchIndex])
+
+  const hits = useMemo(
+    () => (searchIndexRef && deferred ? runSearch(searchIndexRef as SearchIndex, deferred) : []),
+    [searchIndexRef, deferred],
+  )
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -30,8 +44,49 @@ export function HistoryScreen({ onBack, onOpen, onNew }: {
         }
       />
 
+      <label className="mx-auto flex h-9 w-[calc(100%-2rem)] max-w-[680px] items-center gap-2 rounded-[10px] bg-field px-2.5">
+        <Icon name="search" size={16} className="text-quiet" />
+        <input
+          type="search"
+          value={query}
+          onChange={event => setQuery(event.target.value)}
+          placeholder="搜索标题、正文或书名"
+          aria-label="搜索对话"
+          className="w-full bg-transparent text-[15px] outline-none placeholder:text-quiet"
+        />
+      </label>
+
       <div className="scroll-pane min-h-0 flex-1 overscroll-contain">
-        {groups.length ? (
+        {deferred ? (
+          <div className="mx-auto max-w-[680px] px-4 py-4">
+            {searchStatus === 'building' ? (
+              <p role="status" className="px-1 py-2 text-[13px] text-quiet">正在建立本地索引…</p>
+            ) : null}
+            {hits.length ? (
+              <ul className="overflow-hidden rounded-[16px] bg-surface hairline-t hairline-b">
+                {hits.map((hit, index) => (
+                  <li key={`${hit.conversationId}-${hit.messageId ?? hit.source}`} className={cn(index > 0 && 'border-t border-(--separator)')}>
+                    <button
+                      type="button"
+                      onClick={() => (onJump ?? onOpen)(hit.conversationId, hit.messageId)}
+                      className="flex min-h-[56px] w-full flex-col gap-1 px-3.5 py-2.5 text-left active:bg-(--separator)"
+                    >
+                      <span className="flex items-center gap-2">
+                        <span className="min-w-0 flex-1 truncate text-[15px] leading-tight">{hit.conversationTitle}</span>
+                        <span className="shrink-0 text-[11.5px] text-quiet">
+                          {{ title: '标题', book: '书名', message: '正文' }[hit.source]}
+                        </span>
+                      </span>
+                      <span className="line-clamp-2 text-[13px] leading-snug text-quiet">{hit.snippet}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : searchStatus === 'building' ? null : (
+              <p className="px-1 py-6 text-center text-[14px] text-quiet">没有匹配的内容</p>
+            )}
+          </div>
+        ) : groups.length ? (
           <div className="mx-auto max-w-[680px] px-4 py-4">
             {groups.map(group => (
               <section key={group.label} className="mb-5">

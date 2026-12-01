@@ -15,6 +15,23 @@ import { continuationQuestion, continuationWriter } from '@/lib/continuation'
 import { bookContext, type ReadingProgress } from '../../client/features.js'
 import { retryModel } from '../../client/retry-model.js'
 import {
+  loadProviders,
+  migrateLegacyProvider,
+  providerHeadersFor,
+  saveActiveProviderId,
+  saveProviders,
+  type ProviderProfile,
+} from '@/lib/providers'
+import {
+  appendMetrics,
+  loadMetrics,
+  type NormalizedUsage,
+  type RequestMetrics,
+  type RequestStatus,
+} from '@/lib/metrics'
+import type { NoteCache } from '@/lib/readingCache'
+import { digestOf, usableSnapshot } from '@/lib/compact'
+import {
   DEFAULT_SETTINGS,
   KEYS,
   getBook,
@@ -39,6 +56,13 @@ import {
 
 type Status = 'checking' | 'authenticated' | 'unauthenticated' | 'unavailable'
 
+/** Index shape, redeclared so the search module stays out of the shell bundle. */
+export interface SearchIndexLike {
+  entries: unknown[]
+  builtAt: number
+  size: number
+}
+
 export type ModelStatus =
   | { state: 'loading' }
   | { state: 'ready' }
@@ -51,6 +75,19 @@ interface LumenContextValue {
   updateSettings: (patch: Partial<Settings>) => void
   connectProvider: (apiBaseUrl: string, apiKey: string) => Promise<void>
   resetSettings: () => void
+
+  providers: ProviderProfile[]
+  activeProvider: ProviderProfile | null
+  selectProvider: (id: string) => void
+  saveProvider: (profile: ProviderProfile) => void
+  removeProvider: (id: string) => void
+  testProvider: (profile: ProviderProfile) => Promise<{ ok: boolean; message: string; count: number }>
+
+  metrics: RequestMetrics[]
+  clearRequestMetrics: () => void
+  searchIndex: SearchIndexLike | null
+  searchStatus: 'idle' | 'building' | 'ready'
+  buildSearchIndex: () => void
 
   models: ModelOption[]
   modelStatus: ModelStatus
@@ -80,6 +117,11 @@ interface LumenContextValue {
   stop: () => void
   retry: () => Promise<void>
   continueAnswer: () => Promise<void>
+  applyCompact: (snapshotId: string | null) => void
+  generateCompact: (keepRecent: number) => Promise<
+    { ok: true; id: string; summary: string; before: number; after: number } | { ok: false; error: string }
+  >
+  confirmCompact: (id: string) => Promise<boolean>
 
   usage: UsageState
 
@@ -151,6 +193,13 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   const [usage, setUsage] = useState<UsageState>(loadUsage)
   const [syncCode, setSyncCodeState] = useState<string>(loadSyncCode)
   const [storageError, setStorageError] = useState<string | null>(null)
+  const [providers, setProviders] = useState<ProviderProfile[]>(() =>
+    migrateLegacyProvider(loadProviders(), loadSettings()).profiles)
+  const [activeProviderId, setActiveProviderId] = useState<string | null>(() =>
+    migrateLegacyProvider(loadProviders(), loadSettings()).activeId)
+  const [metrics, setMetrics] = useState<RequestMetrics[]>(loadMetrics)
+  const [searchIndex, setSearchIndex] = useState<SearchIndexLike | null>(null)
+  const [searchStatus, setSearchStatus] = useState<'idle' | 'building' | 'ready'>('idle')
 
   // Refs mirror state so the streaming callbacks and the client header hook
   // read the newest values without being re-created (which would restart the
@@ -163,11 +212,27 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   activeIdRef.current = activeId
   const modelRef = useRef(model)
   modelRef.current = model
+  const providersRef = useRef(providers)
+  providersRef.current = providers
+  const activeProviderIdRef = useRef(activeProviderId)
+  activeProviderIdRef.current = activeProviderId
   const abortRef = useRef<AbortController | null>(null)
-  const bookNotes = useRef<{ key: string; notes: Map<string, string>; forceBatches: boolean } | null>(null)
+  const bookNotes = useRef<{ key: string; notes: NoteCache; forceBatches: boolean; stats: { hits: number; misses: number } } | null>(null)
+
+  const activeProvider = useMemo(
+    () => providers.find(item => item.id === activeProviderId) ?? providers[0] ?? null,
+    [providers, activeProviderId],
+  )
+  const activeProviderRef = useRef<ProviderProfile | null>(activeProvider)
+  activeProviderRef.current = activeProvider
+
+  /** Headers for one request: the active profile wins over the legacy pair. */
+  const requestHeaders = useCallback((profile: ProviderProfile | null): Record<string, string> =>
+    profile ? providerHeadersFor(profile) : providerHeaders(settingsRef.current), [])
+
   const client = useMemo(
-    () => new LumenClient('', { headers: () => providerHeaders(settingsRef.current) }),
-    [],
+    () => new LumenClient('', { headers: () => requestHeaders(activeProviderRef.current) }),
+    [requestHeaders],
   )
 
   /* ------------------------------------------------------------ bootstrap */
@@ -255,8 +320,102 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     if (historyReady && !streaming) persistHistory(conversations)
   }, [conversations, historyReady, streaming, persistHistory])
 
+  // Keep a built index current without rebuilding it on every keystroke.
+  useEffect(() => {
+    if (!searchIndex || searchStatus !== 'ready') return
+    const latest = conversations[0]
+    if (!latest) return
+    const timer = window.setTimeout(() => {
+      void import('@/lib/search').then(module => {
+        setSearchIndex(current => (current
+          ? module.updateIndex(current as never, {
+            id: latest.id,
+            title: latest.title,
+            updatedAt: latest.updatedAt,
+            book: latest.book ? { title: latest.book.title } : undefined,
+            messages: latest.messages.map(message => ({ id: message.id, role: message.role, content: message.content })),
+          })
+          : current))
+      }).catch(() => {})
+    }, 400)
+    return () => window.clearTimeout(timer)
+  }, [conversations, searchIndex, searchStatus])
+
   const updateSettings = useCallback((patch: Partial<Settings>) => {
     setSettings(current => ({ ...current, ...patch }))
+  }, [])
+
+  const selectProvider = useCallback((id: string) => {
+    setActiveProviderId(id)
+    saveActiveProviderId(id)
+  }, [])
+
+  const saveProvider = useCallback((profile: ProviderProfile) => {
+    setProviders(current => {
+      const next = current.some(item => item.id === profile.id)
+        ? current.map(item => (item.id === profile.id ? profile : item))
+        : [...current, profile]
+      saveProviders(next)
+      return next
+    })
+    if (!activeProviderIdRef.current) {
+      setActiveProviderId(profile.id)
+      saveActiveProviderId(profile.id)
+    }
+  }, [])
+
+  const removeProvider = useCallback((id: string) => {
+    setProviders(current => {
+      const next = current.filter(item => item.id !== id)
+      saveProviders(next)
+      if (activeProviderIdRef.current === id) {
+        const fallback = next[0]?.id ?? null
+        setActiveProviderId(fallback)
+        saveActiveProviderId(fallback)
+      }
+      return next
+    })
+  }, [])
+
+  const testProvider = useCallback(async (profile: ProviderProfile) => {
+    const probe = new LumenClient('', { headers: () => providerHeadersFor(profile) })
+    try {
+      const list = await probe.models(AbortSignal.timeout?.(12_000))
+      return { ok: true, message: `连接成功，发现 ${list.length} 个模型。`, count: list.length }
+    } catch (failure) {
+      return {
+        ok: false,
+        message: failure instanceof Error ? failure.message : '连接失败。',
+        count: 0,
+      }
+    }
+  }, [])
+
+  const clearRequestMetrics = useCallback(() => {
+    setMetrics([])
+    try {
+      localStorage.removeItem('lumen.metrics.v1')
+    } catch {}
+  }, [])
+
+  /** Build the local search index off the main thread's critical path. */
+  const buildSearchIndex = useCallback(() => {
+    setSearchStatus('building')
+    const source = conversationsRef.current.map(conversation => ({
+      id: conversation.id,
+      title: conversation.title,
+      updatedAt: conversation.updatedAt,
+      book: conversation.book ? { title: conversation.book.title } : undefined,
+      messages: conversation.messages.map(message => ({ id: message.id, role: message.role, content: message.content })),
+    }))
+    // The index code is only needed once someone actually searches.
+    void import('@/lib/search')
+      .then(module => module.buildIndex(source))
+      .then(index => {
+        setSearchIndex(index)
+        setSearchStatus('ready')
+      })
+      .catch(() => setSearchStatus('idle'))
   }, [])
 
   const connectProvider = useCallback(async (apiBaseUrl: string, apiKey: string) => {
@@ -267,6 +426,25 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     setModels(list)
     setModelStatus({ state: 'ready' })
     updateSettings(config)
+    // Keep the active profile in step with the legacy pair, so the services
+    // page and the request headers never disagree.
+    const current = activeProviderRef.current
+    if (current) {
+      const next: ProviderProfile = {
+        ...current,
+        name: current.name || (apiBaseUrl.trim() ? '自定义接口' : 'OpenCode Go'),
+        baseUrl: apiBaseUrl.trim(),
+        apiKey: apiKey.trim(),
+        kind: apiBaseUrl.trim() ? 'custom' : 'opencode-go',
+        updatedAt: Date.now(),
+        probe: { ok: true, at: Date.now(), message: `连接成功，发现 ${list.length} 个模型。`, modelCount: list.length },
+      }
+      setProviders(items => {
+        const updated = items.map(item => (item.id === next.id ? next : item))
+        saveProviders(updated)
+        return updated
+      })
+    }
   }, [updateSettings])
 
   const resetSettings = useCallback(() => {
@@ -393,7 +571,8 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         ?? models.find(option => option.id === modelRef.current) ?? models[0]
       const selectedId = selectedModel?.id ?? conversation.model
       const currentSettings = settingsRef.current
-      const config = providerHeaders(currentSettings)
+      const profile = activeProviderRef.current
+      const config = requestHeaders(profile)
       const savedEffort = currentSettings.reasoningByModel?.[selectedId]
       const effort = selectedModel?.reasoningOptions.find(option => option === savedEffort)
       const readingEffort = selectedModel?.reasoningOptions.find(option => option === 'none')
@@ -404,6 +583,22 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       setStreaming(true)
       setStreamingId(conversationId)
       setError(null)
+
+      /* Turn-level accounting. Every field is either measured here or reported
+         by the provider; nothing is back-filled with a zero. */
+      const turnId = newId()
+      const turnStartedAt = Date.now()
+      let firstEventMs: number | undefined
+      let firstTextMs: number | undefined
+      let lastTextMs: number | undefined
+      let subrequests = 0
+      let unreportedSubrequests = 0
+      let retryCount = 0
+      let noteCacheHit = 0
+      let noteCacheEligible = 0
+      const usageTotals: { input?: number; output?: number; total?: number; cacheRead?: number; cacheWrite?: number; reasoning?: number } = {}
+      let usageReported = false
+      let usageSource = ''
 
       const previousAnswer = conversation.messages.find(message => message.id === replaceId)
       const continuing = resume && previousAnswer?.incomplete && Boolean(previousAnswer.content.trim())
@@ -430,8 +625,11 @@ export function LumenProvider({ children }: { children: ReactNode }) {
 
       let answerStarted = false
       let receivedAnswer = false
+      let failureCode: string | undefined
       const chat = async (body: Record<string, unknown>, signal: AbortSignal, streamAnswer: boolean) => {
         let report: UsageReport | null = null
+        subrequests += 1
+        const subStartedAt = Date.now()
         let output = ''
         let reasoning = ''
         let frame: number | undefined
@@ -465,19 +663,35 @@ export function LumenProvider({ children }: { children: ReactNode }) {
             provider_protocol: selectedModel?.protocol,
             reasoning_effort: streamAnswer ? effort : readingEffort,
           }, event => {
+            firstEventMs ??= Date.now() - turnStartedAt
             if (event.type === 'usage') {
               const input = event.input ?? 0
               const outputTokens = event.output ?? 0
               report = { input, output: outputTokens, total: event.total ?? input + outputTokens }
+              const extra = event as {
+                cacheReadInput?: number; cacheWriteInput?: number; reasoningOutput?: number; source?: string
+              }
+              usageReported = true
+              usageSource ||= extra.source ?? 'worker.usage'
+              usageTotals.input = (usageTotals.input ?? 0) + input
+              usageTotals.output = (usageTotals.output ?? 0) + outputTokens
+              usageTotals.total = (usageTotals.total ?? 0) + (event.total ?? input + outputTokens)
+              if (typeof extra.cacheReadInput === 'number') usageTotals.cacheRead = (usageTotals.cacheRead ?? 0) + extra.cacheReadInput
+              if (typeof extra.cacheWriteInput === 'number') usageTotals.cacheWrite = (usageTotals.cacheWrite ?? 0) + extra.cacheWriteInput
+              if (typeof extra.reasoningOutput === 'number') usageTotals.reasoning = (usageTotals.reasoning ?? 0) + extra.reasoningOutput
             } else if (event.type === 'text') {
               if (streamAnswer && !answerStarted) {
                 answerStarted = true
                 setReadingProgress(null)
+                firstTextMs ??= Date.now() - turnStartedAt
               }
+              if (streamAnswer) lastTextMs = Date.now() - turnStartedAt
               if (continuation) continuation.push(event.text)
               else appendText(event.text)
             } else if (streamAnswer && event.type === 'reasoning') {
               reasoning += event.text
+              firstTextMs ??= Date.now() - turnStartedAt
+              lastTextMs = Date.now() - turnStartedAt
               scheduleFlush()
             }
           }, signal)
@@ -485,19 +699,36 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         } finally {
           continuation?.finish()
           if (streamAnswer) flush()
+          if (!report) unreportedSubrequests += 1
+          else if (Date.now() - subStartedAt < 0) unreportedSubrequests += 1
           setUsage(recordUsage(report))
         }
       }
 
       try {
-        const messages = conversation.messages
+        const transcript = conversation.messages
           .filter(item => item.id !== replaceId && !item.incomplete && item.content.trim())
+        // A compaction only changes what is *sent*: the transcript on screen and
+        // in storage keeps every message.
+        const compacted = await usableSnapshot(
+          conversation.activeCompactId, conversationId, conversation.messages,
+        )
+        const compactedIds = new Set(compacted?.coveredMessageIds ?? [])
+        const messages = transcript
+          .filter(item => !compactedIds.has(item.id))
           .map(item => ({
             role: item.role,
             content: continuing && item.id === user.id
               ? continuationQuestion(question, answer.content, selectedModel?.contextTokens) : modelContent(item),
             reasoning_content: item.reasoning,
           }))
+        if (compacted) {
+          messages.unshift({
+            role: 'assistant' as const,
+            content: `【此前对话的摘要】\n${compacted.summary}`,
+            reasoning_content: undefined,
+          })
+        }
         const modelLimit = selectedModel?.outputTokens ?? Infinity
         let maxOutput = requestedOutput === undefined ? undefined : Math.min(requestedOutput, modelLimit)
         const writeAnswer = async (system?: string, splitInsteadOfRetry?: (failure: unknown) => boolean) => {
@@ -510,7 +741,10 @@ export function LumenProvider({ children }: { children: ReactNode }) {
             controller.signal,
             {
               canRetry: failure => !answerStarted && !splitInsteadOfRetry?.(failure),
-              onRetry: () => setReadingProgress({ stage: 'retry', done: 0, total: 0 }),
+              onRetry: () => {
+                retryCount += 1
+                setReadingProgress({ stage: 'retry', done: 0, total: 0 })
+              },
             },
           )
           if (!receivedAnswer) {
@@ -529,12 +763,28 @@ export function LumenProvider({ children }: { children: ReactNode }) {
           if (readingLimit < 16) throw new Error('上下文空间不足，请清理对话历史或选择上下文更大的模型。')
           const bookOutput = Math.min(maxOutput ?? 8_192, modelLimit, readingLimit)
           maxOutput = bookOutput
+          // The cache key covers everything that can change the notes: content
+          // hash, scope, provider, model, protocol, effort, question and budget.
+          // Loaded on the first book request: reading is not on the start-up path.
+          const { createPersistentNoteCache, questionHash, rangeHash } = await import('@/lib/readingCache')
+          const [contentHash, scopeHash, askHash] = await Promise.all([
+            digestOf(book.chapters.map((chapter, index) => ({ id: String(index), content: chapter.text }))),
+            Promise.resolve(rangeHash(book.chapters, bookRecord.focusChapter ?? null)),
+            questionHash(question),
+          ])
           const key = JSON.stringify([
-            conversationId, user.id, book.meta.id, bookRecord.focusChapter ?? null,
-            selectedId, selectedModel?.protocol, context, modelLimit, readingEffort, config,
+            book.meta.id, contentHash, scopeHash,
+            profile?.id ?? 'legacy', selectedId, selectedModel?.protocol ?? '',
+            readingEffort ?? 'default', askHash, bookOutput,
           ])
           if (bookNotes.current?.key !== key) {
-            bookNotes.current = { key, notes: new Map(), forceBatches: false }
+            const stats = { hits: 0, misses: 0 }
+            bookNotes.current = {
+              key,
+              notes: createPersistentNoteCache(stats),
+              forceBatches: false,
+              stats,
+            }
           }
           const reading = bookNotes.current
           const prepareBook = () => bookContext({
@@ -551,6 +801,10 @@ export function LumenProvider({ children }: { children: ReactNode }) {
             notesCache: reading.notes,
             forceBatches: reading.forceBatches,
             parallelism: /(?:^|-)free$/i.test(selectedId) ? 1 : 2,
+            onNoteCache: ({ hit }) => {
+              noteCacheEligible += 1
+              if (hit) noteCacheHit += 1
+            },
             callModel: (prompt, options, signal) => chat({
               system: options.system,
               messages: [{ role: 'user', content: prompt }],
@@ -586,6 +840,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         }))
       } catch (failure) {
         const cause = failure instanceof Error && failure.cause instanceof ApiError ? failure.cause : failure
+        failureCode = cause instanceof ApiError ? (cause.code ?? 'error') : 'error'
         if (cause instanceof ApiError && cause.status === 401) setStatus('unauthenticated')
         if (!controller.signal.aborted) {
           setError({ id: conversationId, message:
@@ -603,13 +858,47 @@ export function LumenProvider({ children }: { children: ReactNode }) {
             : item.messages.filter(message => message.id !== answerId || message.content.trim()),
         }))
       } finally {
+        const status: RequestStatus = controller.signal.aborted
+          ? 'canceled'
+          : receivedAnswer
+            ? (failureCode ? 'incomplete' : 'completed')
+            : 'failed'
+        const usage: NormalizedUsage = {
+          inputTotal: usageTotals.input,
+          outputTotal: usageTotals.output,
+          total: usageTotals.total,
+          cacheReadInput: usageTotals.cacheRead,
+          cacheWriteInput: usageTotals.cacheWrite,
+          reasoningOutput: usageTotals.reasoning,
+          providerReported: usageReported,
+          source: usageSource || 'provider.unreported',
+        }
+        setMetrics(appendMetrics({
+          id: turnId,
+          logicalTurnId: turnId,
+          conversationId,
+          modelId: selectedId,
+          providerId: profile?.id ?? 'legacy',
+          startedAt: turnStartedAt,
+          status,
+          firstEventMs,
+          firstTextMs,
+          lastTextMs,
+          totalMs: Date.now() - turnStartedAt,
+          usage,
+          subrequests,
+          unreportedSubrequests,
+          noteCacheHit,
+          noteCacheEligible,
+          retryCount,
+        }))
         abortRef.current = null
         setReadingProgress(null)
         setStreamingId(null)
         setStreaming(false)
       }
     },
-    [appendToAnswer, models],
+    [appendToAnswer, models, requestHeaders],
   )
 
   const send = useCallback(
@@ -672,6 +961,91 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   const retry = useCallback(() => repeatAnswer(false), [repeatAnswer])
   const continueAnswer = useCallback(() => repeatAnswer(true), [repeatAnswer])
 
+  /** Point a conversation at an approved snapshot, or clear the pointer. */
+  const applyCompact = useCallback((snapshotId: string | null) => {
+    const target = activeIdRef.current
+    if (!target) return
+    setConversations(current => current.map(item => item.id === target
+      ? { ...item, activeCompactId: snapshotId ?? undefined, updatedAt: Date.now() }
+      : item))
+  }, [])
+
+  /**
+   * Ask the model for a summary of a history prefix. This costs tokens and the
+   * UI says so before calling. A failure leaves `activeCompactId` untouched.
+   */
+  const generateCompact = useCallback(async (keepRecent: number) => {
+    const conversation = conversationsRef.current.find(item => item.id === activeIdRef.current)
+    if (!conversation) return { ok: false as const, error: '没有打开的对话。' }
+    if (abortRef.current) return { ok: false as const, error: '正在生成回答，请先停止。' }
+    const plan = (await import('@/lib/compact')).planCompaction(
+      conversation.messages.map(message => ({ id: message.id, role: message.role, content: message.content })),
+      keepRecent,
+    )
+    if (!plan.coveredMessageIds.length) {
+      return { ok: false as const, error: '没有可以压缩的历史；先保留更少的最近轮次。' }
+    }
+    const covered = conversation.messages.filter(message => plan.coveredMessageIds.includes(message.id))
+    if (!covered.length) return { ok: false as const, error: '找不到要压缩的消息。' }
+    const transcript = covered
+      .map(message => `${message.role === 'user' ? '用户' : '助手'}：${message.content}`)
+      .join('\n\n')
+      .slice(0, 60_000)
+    const { COMPACT_PROMPT, saveSnapshot } = await import('@/lib/compact')
+    const selectedModel = models.find(option => option.id === conversation.model)
+      ?? models.find(option => option.id === modelRef.current) ?? models[0]
+    const controller = new AbortController()
+    abortRef.current = controller
+    setStreaming(true)
+    let summary = ''
+    try {
+      await client.chat({
+        model: selectedModel?.id ?? conversation.model,
+        provider_protocol: selectedModel?.protocol,
+        messages: [{ role: 'user', content: `${COMPACT_PROMPT}\n\n${transcript}` }],
+        max_tokens: 1500,
+        session_id: conversation.id,
+      }, event => {
+        if (event.type === 'text') summary += event.text
+      }, controller.signal)
+      if (!summary.trim()) return { ok: false as const, error: '模型没有返回摘要，未修改上下文设置。' }
+      const snapshot = {
+        id: newId(),
+        conversationId: conversation.id,
+        coveredMessageIds: plan.coveredMessageIds,
+        summary: summary.trim(),
+        sourceDigest: await digestOf(covered),
+        modelId: selectedModel?.id ?? conversation.model,
+        createdAt: Date.now(),
+      }
+      await saveSnapshot(snapshot)
+      return {
+        ok: true as const,
+        id: snapshot.id,
+        summary: snapshot.summary,
+        before: plan.estimatedTokensBefore,
+        after: plan.estimatedTokensAfter,
+      }
+    } catch (failure) {
+      return {
+        ok: false as const,
+        error: failure instanceof Error ? failure.message : '摘要生成失败，未修改上下文设置。',
+      }
+    } finally {
+      abortRef.current = null
+      setStreaming(false)
+    }
+  }, [client, models])
+
+  const confirmCompact = useCallback(async (id: string) => {
+    const { getSnapshot, saveSnapshot } = await import('@/lib/compact')
+    const snapshot = await getSnapshot(id)
+    if (!snapshot) return false
+    await saveSnapshot({ ...snapshot, approvedAt: Date.now() })
+    applyCompact(id)
+    return true
+  }, [applyCompact])
+
   /* ----------------------------------------------------------------- auth */
 
   const signIn = useCallback(
@@ -703,6 +1077,17 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     updateSettings,
     connectProvider,
     resetSettings,
+    providers,
+    activeProvider,
+    selectProvider,
+    saveProvider,
+    removeProvider,
+    testProvider,
+    metrics,
+    clearRequestMetrics,
+    searchIndex,
+    searchStatus,
+    buildSearchIndex,
     models,
     modelStatus,
     refreshModels: useCallback(() => setModelRefresh(n => n + 1), []),
@@ -729,6 +1114,9 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     stop,
     retry,
     continueAnswer,
+    applyCompact,
+    generateCompact,
+    confirmCompact,
     usage,
     signIn,
     syncCode,

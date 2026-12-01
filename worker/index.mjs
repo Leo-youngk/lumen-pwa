@@ -470,7 +470,7 @@ async function handleChat(request, env) {
             throw new ChatFailure("模型返回的数据格式异常。", "bad_stream");
           }
           eventCount++;
-          usage = parseProviderUsage(event, usage);
+          usage = parseProviderUsage(event, usage, endpointPath);
           if (event.type === "error" || event.error || event.type === "response.failed") throw providerFailure(event);
 
           if (usesResponses) {

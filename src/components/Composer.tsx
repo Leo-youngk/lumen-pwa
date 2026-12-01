@@ -14,6 +14,8 @@ export interface ComposerProps {
   placeholder?: string
   leading?: React.ReactNode
   context?: React.ReactNode
+  /** Second row under the field: model entry and the context ring. */
+  toolbar?: React.ReactNode
   inputRef: RefObject<HTMLTextAreaElement | null>
   onAttach: (file: File) => void
 }
@@ -38,6 +40,7 @@ export function Composer({
   placeholder = '问 Lumen…',
   leading,
   context,
+  toolbar,
   inputRef: field,
   onAttach,
 }: ComposerProps) {
@@ -187,6 +190,7 @@ export function Composer({
           />
         </button>
       </form>
+      {toolbar ? <div className="mt-1.5 flex items-center gap-1.5 px-0.5">{toolbar}</div> : null}
     </div>
   )
 }

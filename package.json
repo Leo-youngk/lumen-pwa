@@ -8,7 +8,10 @@
     "preview": "vite preview",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tools/*.test.mjs"
+    "test": "node --test tools/*.test.mjs",
+    "ui:lab": "vite --open /lab/index.html",
+    "test:live": "node --test tools/*.live.test.mjs",
+    "smoke": "node tools/smoke.mjs"
   },
   "dependencies": {
     "clsx": "^2.1.1",

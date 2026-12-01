@@ -47,6 +47,12 @@ export default defineConfig({
     sourcemap: false,
     chunkSizeWarningLimit: 800,
     rollupOptions: {
+      // The component lab is a separate entry that only exists in dev; a
+      // production build keeps the single-app entry so `lab/` and its fixtures
+      // never ship.
+      input: process.env.LAB === '1'
+        ? { main: fileURLToPath(new URL('./index.html', import.meta.url)), lab: fileURLToPath(new URL('./lab/index.html', import.meta.url)) }
+        : undefined,
       output: {
         // Split the heavy, conditionally-used libraries out of the shell so a
         // cold start downloads only what the first screen needs.

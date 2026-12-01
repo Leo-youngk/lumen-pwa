@@ -44,6 +44,9 @@ export function downloadBook(meta, chapters) {
 const encoder = new TextEncoder()
 const byteLength = value => encoder.encode(value).byteLength
 
+/** Shared in-flight note requests, keyed by the cache key. */
+const inFlightNotes = new Map()
+
 function splitByBytes(text, budget) {
   const sections = []
   let offset = 0
@@ -111,6 +114,7 @@ async function mapLimited(batches, task, signal, parallelism, progress) {
 export async function bookContext({
   meta, chapters, focus, question, history, knownContext, maxOutput, modelOutput,
   callModel, progress, signal, notesCache = new Map(), forceBatches = false, parallelism = 2,
+  onNoteCache,
 }) {
   if (focus != null && !chapters[focus]) throw new Error('找不到选中的章节，请重新选择阅读范围。')
   const selected = focus == null ? chapters.map((_, index) => index) : [focus]
@@ -143,12 +147,29 @@ export async function bookContext({
   const readingPrompt = `${prompt}\n依照原文顺序逐段阅读这一批。记录与问题有关的事实、论证和具体细节，保留内部章节位置。对于梳理全书等问题，覆盖本批次中的每一节。只写简明的阅读笔记。`
   async function cachedNotes(system, maxTokens, workSignal) {
     const key = maxTokens + ':' + system
-    if (notesCache.has(key)) return notesCache.get(key)
-    const notes = await retryModel(() => callModel(question, { maxTokens, system }, workSignal), workSignal)
-    workSignal.throwIfAborted()
-    if (!notes.trim()) throw new Error('模型没有返回阅读笔记。')
-    notesCache.set(key, notes)
-    return notes
+    // The cache may be a synchronous Map or an IndexedDB-backed store that
+    // resolves later, so it is always awaited.
+    const cached = await notesCache.get(key)
+    if (typeof cached === 'string') {
+      onNoteCache?.({ hit: true, key })
+      return cached
+    }
+    onNoteCache?.({ hit: false, key })
+    // Two batches with the same key can start at once; only one should be paid for.
+    let shared = inFlightNotes.get(key)
+    if (!shared) {
+      shared = (async () => {
+        const notes = await retryModel(() => callModel(question, { maxTokens, system }, workSignal), workSignal)
+        workSignal.throwIfAborted()
+        if (!notes.trim()) throw new Error('模型没有返回阅读笔记。')
+        await notesCache.set(key, notes)
+        return notes
+      })().finally(() => {
+        if (inFlightNotes.get(key) === shared) inFlightNotes.delete(key)
+      })
+      inFlightNotes.set(key, shared)
+    }
+    return shared
   }
   async function readBatch(sourceText, workSignal) {
     try {

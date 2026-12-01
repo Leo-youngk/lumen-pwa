@@ -51,7 +51,7 @@ interface RawModel {
 export type ChatEvent =
   | { type: 'text'; text: string }
   | { type: 'reasoning'; text: string }
-  | { type: 'usage'; input?: number; output?: number; total?: number }
+  | { type: 'usage'; input?: number; output?: number; total?: number; cacheReadInput?: number; cacheWriteInput?: number; reasoningOutput?: number; source?: string }
   | { type: 'done' }
   | { type: 'error'; error: string; code?: string; status?: number; retryAfterMs?: number }
 

@@ -1,22 +1,31 @@
-import { Activity, useCallback, useEffect, useRef, useState } from 'react'
+import { Activity, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { ChatScreen } from '@/screens/ChatScreen'
-import { HistoryScreen } from '@/screens/HistoryScreen'
 import { ModelSheet, ScopeSheet } from '@/screens/ModelSheet'
-import { SettingsScreen } from '@/screens/SettingsScreen'
 import { SignInScreen } from '@/screens/SignInScreen'
 import { Sheet } from '@/components/Sheet'
 import { SideDrawer } from '@/components/SideDrawer'
 import { List, Row } from '@/components/List'
 import { Icon } from '@/components/Icon'
 import { importEpub, prepareEpubImporter } from '@/lib/epub'
-import { isPinned, newId, putBook, saveConversations, sortConversations, type BookRecord } from '@/lib/store'
+import { isPinned, newId, putBook, saveConversations, sortConversations, type BookRecord, type Conversation } from '@/lib/store'
 import { useLumen } from '@/state/LumenContext'
 import { useTheme, useViewport } from '@/lib/viewport'
 import { useServiceWorker } from '@/lib/useServiceWorker'
 import { cn } from '@/lib/cn'
 import { clearChatDraft } from '@/hooks/useChatDraft'
 
-type Route = 'home' | 'chat' | 'history' | 'settings'
+/** Secondary screens stay out of the shell bundle: none of them is on the first paint. */
+const HistoryScreen = lazy(() => import('@/screens/HistoryScreen').then(m => ({ default: m.HistoryScreen })))
+const SettingsScreen = lazy(() => import('@/screens/SettingsScreen').then(m => ({ default: m.SettingsScreen })))
+const UsageScreen = lazy(() => import('@/screens/UsageScreen').then(m => ({ default: m.UsageScreen })))
+const BranchMap = lazy(() => import('@/screens/BranchMap').then(m => ({ default: m.BranchMap })))
+
+/** Count direct branches of a conversation before it is deleted. */
+function branchDependents(conversations: Conversation[], id: string): number {
+  return conversations.filter(item => item.branchOrigin?.conversationId === id).length
+}
+
+type Route = 'home' | 'chat' | 'history' | 'settings' | 'usage'
 
 export function App() {
   const {
@@ -32,6 +41,9 @@ export function App() {
   const [models, setModels] = useState(false)
   const [scope, setScope] = useState(false)
   const [options, setOptions] = useState(false)
+  const [branches, setBranches] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string; dependents: number } | null>(null)
+  const [jumpTarget, setJumpTarget] = useState<{ conversationId: string; messageId: string } | null>(null)
   const [importStatus, setImportStatus] = useState('')
   const uploading = Boolean(importStatus)
   const uploadInFlight = useRef(false)
@@ -45,7 +57,9 @@ export function App() {
   }, [status])
 
   const navigate = useCallback((next: Route) => {
-    if (next === 'settings' && route !== 'settings') settingsReturn.current = route
+    if ((next === 'settings' || next === 'usage') && route !== 'settings' && route !== 'usage') {
+      settingsReturn.current = route
+    }
     navigationRevision.current += 1
     setDrawer(false)
     setOptions(false)
@@ -59,8 +73,10 @@ export function App() {
     navigate('home')
   }, [navigate])
 
-  const openChat = useCallback((id: string) => {
+  const openChat = useCallback((id: string, messageId?: string | null) => {
     openConversation(id)
+    // A search hit opens the conversation scrolled to the real message.
+    setJumpTarget(messageId ? { conversationId: id, messageId } : null)
     navigate('chat')
   }, [navigate, openConversation])
 
@@ -159,21 +175,66 @@ export function App() {
               onUpload={file => void upload(file, activeId)}
               importStatus={importStatus}
               onSent={() => navigate('chat')}
+              jumpMessageId={jumpTarget?.conversationId === activeId ? jumpTarget.messageId : null}
             />
           </Activity>
 
           {route === 'history' ? (
-            <HistoryScreen onBack={() => navigate('home')} onNew={newConversation} onOpen={openChat} />
+            <Suspense fallback={<ScreenFallback label="正在打开对话列表" />}>
+              <HistoryScreen
+                onBack={() => navigate('home')}
+                onNew={newConversation}
+                onOpen={openChat}
+                onJump={(id, messageId) => openChat(id, messageId)}
+              />
+            </Suspense>
           ) : null}
 
           {route === 'settings' ? (
-            <SettingsScreen onBack={() => navigate(settingsReturn.current)} onOpenModels={() => setModels(true)} />
+            <Suspense fallback={<ScreenFallback label="正在打开设置" />}>
+              <SettingsScreen
+                onBack={() => navigate(settingsReturn.current)}
+                onOpenModels={() => setModels(true)}
+                onOpenUsage={() => navigate('usage')}
+              />
+            </Suspense>
+          ) : null}
+
+          {route === 'usage' ? (
+            <Suspense fallback={<ScreenFallback label="正在打开用量" />}>
+              <UsageScreen onBack={() => navigate(settingsReturn.current)} />
+            </Suspense>
           ) : null}
         </main>
       </div>
 
       <ModelSheet open={models} onClose={() => setModels(false)} />
       <ScopeSheet open={scope} onClose={() => setScope(false)} />
+      <BranchMap open={branches} onClose={() => setBranches(false)} focusId={activeId ?? null} />
+      <Sheet open={Boolean(pendingDelete)} title="删除对话" onClose={() => setPendingDelete(null)}>
+        <div className="space-y-3 pb-2">
+          <p className="text-[15px] leading-relaxed">删除「{pendingDelete?.title}」？</p>
+          {pendingDelete?.dependents ? (
+            <p className="rounded-[12px] bg-field p-3 text-[13px] leading-relaxed text-secondary">
+              这个对话有 {pendingDelete.dependents} 个分支。分支是独立的，删除父对话不会删除它们，但它们会从分支图里失去原来的分叉点。
+            </p>
+          ) : (
+            <p className="text-[13px] leading-relaxed text-quiet">删除后无法恢复。</p>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (!pendingDelete) return
+              deleteConversation(pendingDelete.id)
+              if (pendingDelete.id === activeId) navigate('home')
+              setPendingDelete(null)
+            }}
+            className="w-full rounded-[14px] bg-danger py-3.5 text-center text-[17px] text-white active:opacity-60"
+          >
+            删除
+          </button>
+        </div>
+      </Sheet>
 
       {/* Remove navigation overlays before the Settings page paints. */}
       {route !== 'settings' ? <SideDrawer
@@ -185,8 +246,13 @@ export function App() {
         onNew={newConversation}
         onSettings={() => navigate('settings')}
         onDelete={id => {
-          deleteConversation(id)
-          if (id === activeId) navigate('home')
+          const target = conversations.find(item => item.id === id)
+          if (!target) return
+          setPendingDelete({
+            id,
+            title: target.title,
+            dependents: branchDependents(conversations, id),
+          })
         }}
       /> : null}
 
@@ -211,6 +277,16 @@ export function App() {
                 }}
               />
             ) : null}
+            {activeId ? (
+              <Row
+                icon="chat"
+                label="对话分支"
+                onClick={() => {
+                  setBranches(true)
+                  setOptions(false)
+                }}
+              />
+            ) : null}
             <Row
               icon="settings"
               label="设置"
@@ -224,8 +300,14 @@ export function App() {
             <button
               type="button"
               onClick={() => {
-                deleteConversation(activeId)
-                navigate('home')
+                const target = conversations.find(item => item.id === activeId)
+                if (target) {
+                  setPendingDelete({
+                    id: activeId,
+                    title: target.title,
+                    dependents: branchDependents(conversations, activeId),
+                  })
+                }
                 setOptions(false)
               }}
               className="mx-4 mb-2 w-[calc(100%-2rem)] rounded-[14px] bg-surface py-3.5 text-center text-[17px] text-danger active:opacity-60"
@@ -258,6 +340,14 @@ export function App() {
           </p>
         </div>
       ) : null}
+    </div>
+  )
+}
+
+function ScreenFallback({ label }: { label: string }) {
+  return (
+    <div role="status" className="grid h-full place-items-center text-[14px] text-quiet">
+      {label}…
     </div>
   )
 }
@@ -330,6 +420,9 @@ function Sidebar({
       <div className="border-t border-(--separator) p-2">
         <SidebarLink active={route === 'history'} onClick={() => onNavigate('history')}>
           全部对话
+        </SidebarLink>
+        <SidebarLink active={route === 'usage'} onClick={() => onNavigate('usage')}>
+          用量与性能
         </SidebarLink>
         <SidebarLink active={route === 'settings'} onClick={() => onNavigate('settings')}>
           设置

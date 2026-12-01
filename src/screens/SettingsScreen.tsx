@@ -1,10 +1,13 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BarButton, NavigationBar } from '@/components/NavigationBar'
 import { List, Row } from '@/components/List'
 import { Sheet } from '@/components/Sheet'
 import { useLumen } from '@/state/LumenContext'
 import { cn } from '@/lib/cn'
 import type { ThemeName } from '@/lib/store'
+import { ProviderSheet } from '@/screens/ProviderSheet'
+import { maskKey } from '@/lib/providers'
+import { clearNoteCache, noteCacheStats } from '@/lib/readingCache'
 
 const THEMES: { value: ThemeName; label: string }[] = [
   { value: 'light', label: '浅色' },
@@ -16,14 +19,23 @@ const THEMES: { value: ThemeName; label: string }[] = [
 export function SettingsScreen({
   onBack,
   onOpenModels,
+  onOpenUsage,
 }: {
   onBack: () => void
   onOpenModels: () => void
+  onOpenUsage: () => void
 }) {
-  const { settings, updateSettings, resetSettings, usage, model, modelLabel, modelStatus, refreshModels } =
+  const { settings, updateSettings, resetSettings, usage, model, modelLabel, modelStatus, refreshModels, providers, activeProvider } =
     useLumen()
   const [themeSheet, setThemeSheet] = useState(false)
   const [advanced, setAdvanced] = useState(false)
+  const [providerSheet, setProviderSheet] = useState(false)
+  const [cacheInfo, setCacheInfo] = useState<{ count: number; bytes: number } | null>(null)
+  const [cacheMessage, setCacheMessage] = useState('')
+
+  useEffect(() => {
+    void noteCacheStats().then(setCacheInfo)
+  }, [])
 
   const themeLabel = THEMES.find(item => item.value === settings.theme)?.label ?? '浅色'
 
@@ -77,8 +89,11 @@ export function SettingsScreen({
               <Row
                 icon="provider"
                 label="模型服务"
-                detail={settings.apiBaseUrl.trim() ? '自定义接口' : 'OpenCode Go'}
-                value={modelStatus.state === 'ready' ? '已连接' : modelStatus.state === 'loading' ? '连接中' : '未连接'}
+                detail={activeProvider
+                  ? `${activeProvider.name} · ${maskKey(activeProvider.apiKey) || '缺少 Key'}`
+                  : settings.apiBaseUrl.trim() ? '自定义接口' : 'OpenCode Go'}
+                value={providers.length ? `${providers.length} 个` : undefined}
+                onClick={() => setProviderSheet(true)}
               />
               <Row
                 icon="chip"
@@ -137,6 +152,27 @@ export function SettingsScreen({
               <Row icon="usage" tone="teal" label="累计 Token" value={formatTokens(usage.total)} />
               <Row label="输入" value={formatTokens(usage.input)} />
               <Row label="输出" value={formatTokens(usage.output)} />
+              <Row icon="usage" label="用量与性能" onClick={onOpenUsage} />
+            </List>
+
+            <List
+              header="阅读缓存"
+              footer={cacheMessage || "缓存只保存模型生成的阅读笔记，不含书籍原文。清缓存不会删除书籍、历史或对话。"}
+            >
+              <Row
+                label="缓存批次"
+                value={cacheInfo ? `${cacheInfo.count} 份` : '读取中'}
+                detail={cacheInfo ? `约 ${Math.round(cacheInfo.bytes / 1024)} KB · 7 天内可用` : undefined}
+              />
+              <Row
+                label="清空阅读缓存"
+                onClick={() => {
+                  void clearNoteCache().then(count => {
+                    setCacheMessage(`已清理 ${count} 份阅读笔记缓存。`)
+                    void noteCacheStats().then(setCacheInfo)
+                  })
+                }}
+              />
             </List>
 
             <List header="高级" footer="自定义接口通过 Lumen 的 Worker 连接模型服务。">
@@ -173,6 +209,7 @@ export function SettingsScreen({
       </Sheet>
 
       <AdvancedSheet open={advanced} onClose={() => setAdvanced(false)} onConnected={onOpenModels} />
+      <ProviderSheet open={providerSheet} onClose={() => setProviderSheet(false)} />
     </div>
   )
 }

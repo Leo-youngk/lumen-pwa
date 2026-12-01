@@ -1,72 +1,67 @@
-import { memo, useMemo, useState } from 'react'
-import type { Conversation, Message } from '@/lib/store'
+/**
+ * Context ring.
+ *
+ * Deliberately tiny: it is on screen in the composer at all times, so it only
+ * draws a circle. The breakdown, sliders and compaction live in a lazily loaded
+ * sheet.
+ */
+import { Suspense, lazy, useMemo, useState } from 'react'
+import { useLumen } from '@/state/LumenContext'
 
-function estimateTokens(text: string): number {
+const ContextSheet = lazy(() =>
+  import('@/components/ContextSheet').then(module => ({ default: module.ContextSheet })),
+)
+
+/** Same 4-characters-per-token estimate the planner uses. */
+function roughTokens(text: string): number {
   return Math.ceil(text.length / 4)
 }
 
-export const ContextLens = memo(function ContextLens({
-  messages,
-  book,
-  quote,
-  draft,
-  modelLimit,
-}: {
-  messages: Message[]
-  book?: Conversation['book']
-  quote?: string
-  draft?: string
-  modelLimit?: number
-}) {
+export function ContextLens({ draft, quote }: { draft?: string; quote?: string }) {
+  const { active, models } = useLumen()
   const [open, setOpen] = useState(false)
-  const breakdown = useMemo(() => {
-    const history = messages.map(m => m.content + (m.reasoning ?? '')).join('\n')
-    const bookText = book?.markdown ?? ''
-    const parts = [
-      { kind: 'system', tokens: 120, estimated: true },
-      { kind: 'history', tokens: estimateTokens(history), estimated: true },
-      { kind: 'book', tokens: estimateTokens(bookText), estimated: true },
-      { kind: 'quote', tokens: estimateTokens(quote ?? ''), estimated: true },
-      { kind: 'draft', tokens: estimateTokens(draft ?? ''), estimated: true },
-    ]
-    const planned = parts.reduce((sum, p) => sum + p.tokens, 0)
-    return { parts, planned }
-  }, [messages, book, quote, draft])
+  const model = models.find(item => item.id === active?.model)
 
-  const limit = modelLimit ?? 128000
-  const percent = Math.min(100, Math.round((breakdown.planned / limit) * 100))
+  // Only lengths matter here; the ring must not re-render on every streamed
+  // character of an unrelated message.
+  const percent = useMemo(() => {
+    const limit = model?.contextTokens
+    if (!limit) return undefined
+    const history = (active?.messages ?? []).reduce(
+      (total, message) => total + roughTokens(message.content) + roughTokens(message.reasoning ?? ''), 0)
+    const planned = 120 + history + (quote ? roughTokens(quote) : 0)
+    return Math.min(100, Math.round((planned / limit) * 100))
+  }, [active?.messages, model?.contextTokens, quote])
+
   const radius = 10
   const circumference = 2 * Math.PI * radius
-  const offset = circumference - (percent / 100) * circumference
+  const offset = percent === undefined ? 0 : circumference - (percent / 100) * circumference
+  const warn = percent !== undefined && percent >= 90
 
   return (
-    <div className="relative inline-flex items-center">
+    <>
       <button
         type="button"
-        onClick={() => setOpen(o => !o)}
-        aria-label="上下文容量"
-        className="grid size-7 place-items-center"
+        onClick={() => setOpen(true)}
+        aria-label={percent === undefined ? '上下文容量未知' : `上下文已用 ${percent}%`}
+        className="grid size-8 place-items-center rounded-full"
       >
-        <svg width="24" height="24" viewBox="0 0 24 24" className="-rotate-90">
-          <circle cx="12" cy="12" r={radius} fill="none" stroke="currentColor" strokeWidth="2" className="text-(--separator)" />
-          <circle cx="12" cy="12" r={radius} fill="none" stroke="currentColor" strokeWidth="2" className="text-ink" strokeDasharray={circumference} strokeDashoffset={offset} />
+        <svg width="24" height="24" viewBox="0 0 24 24" className="-rotate-90" aria-hidden="true">
+          <circle cx="12" cy="12" r={radius} fill="none" strokeWidth="2" stroke="currentColor" className="text-(--separator-strong)" />
+          {percent !== undefined ? (
+            <circle
+              cx="12" cy="12" r={radius} fill="none" strokeWidth="2" strokeLinecap="round"
+              stroke="currentColor" className={warn ? 'text-danger' : 'text-ink'}
+              strokeDasharray={circumference} strokeDashoffset={offset}
+            />
+          ) : null}
         </svg>
       </button>
       {open ? (
-        <div className="absolute bottom-9 right-0 z-30 w-64 rounded-[12px] border border-(--separator) bg-surface p-3 text-[12px] shadow-lg">
-          <p className="mb-2 font-medium">上下文容量 · 估算</p>
-          <p className="mb-2 tabular-nums">{breakdown.planned.toLocaleString()} / {limit.toLocaleString()} tokens ({percent}%)</p>
-          <ul className="space-y-1">
-            {breakdown.parts.map(p => (
-              <li key={p.kind} className="flex justify-between">
-                <span>{p.kind}</span>
-                <span className="tabular-nums">{p.tokens.toLocaleString()}</span>
-              </li>
-            ))}
-          </ul>
-          <p className="mt-2 text-[11px] text-quiet">未知模型上限不显示百分比；当前为估算。</p>
-        </div>
+        <Suspense fallback={null}>
+          <ContextSheet open onClose={() => setOpen(false)} quote={quote} draft={draft} />
+        </Suspense>
       ) : null}
-    </div>
+    </>
   )
-})
+}

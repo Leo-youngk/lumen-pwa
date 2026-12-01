@@ -12,3 +12,4 @@ __pycache__/
 
 # screenshot harness output (Chrome profile can hold file locks)
 .shots/
+.shots*/

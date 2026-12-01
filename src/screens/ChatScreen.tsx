@@ -14,6 +14,9 @@ function answerContainer(node: Node | null) {
   return element?.closest('[data-assistant-answer]')
 }
 
+/** Old messages are paged in rather than all mounted at once. */
+const PAGE_SIZE = 60
+
 export interface ChatScreenProps {
   onOpenDrawer: () => void
   onOpenOptions: () => void
@@ -23,6 +26,8 @@ export interface ChatScreenProps {
   onUpload: (file: File) => void
   importStatus: string
   onSent: () => void
+  /** Scroll to this message once the conversation is on screen. */
+  jumpMessageId?: string | null
 }
 
 export function ChatScreen({
@@ -34,6 +39,7 @@ export function ChatScreen({
   onUpload,
   importStatus,
   onSent,
+  jumpMessageId,
 }: ChatScreenProps) {
   const {
     active,
@@ -67,6 +73,9 @@ export function ChatScreen({
   const [belowFold, setBelowFold] = useState(false)
 
   const messages = active?.messages ?? []
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
+  const visible = messages.length > visibleCount ? messages.slice(messages.length - visibleCount) : messages
+  const hiddenCount = messages.length - visible.length
   const generating = streamingId === active?.id
   const modelReady = modelStatus.state === 'ready' && models.length > 0
   const canRetry = !streaming && !uploading && modelReady
@@ -76,6 +85,7 @@ export function ChatScreen({
     setDraftScope(conversationKey)
     setSelection('')
     setBelowFold(false)
+    setVisibleCount(PAGE_SIZE)
   }
   const progressLabel = !generating ? '' : readingProgress?.stage === 'direct'
     ? '正在发送所选范围内的全部正文…'
@@ -152,6 +162,22 @@ export function ChatScreen({
     node.scrollTop = node.scrollHeight
   }
 
+  // A search hit opens the conversation at the matched message, not at the end.
+  useEffect(() => {
+    if (!jumpMessageId || !active) return
+    const timer = window.setTimeout(() => {
+      const container = feed.current?.querySelector(`[data-message-id="${CSS.escape(jumpMessageId)}"]`)
+      if (!container) return
+      stick.current = false
+      setBelowFold(true)
+      container.scrollIntoView({
+        block: 'center',
+        behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      })
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [jumpMessageId, active])
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <NavigationBar
@@ -183,8 +209,30 @@ export function ChatScreen({
           className="scroll-pane min-h-0 flex-1 overscroll-contain"
         >
           <div ref={transcript} className={cn('mx-auto w-full max-w-[680px] pt-2', settings.compactMode ? 'pb-2' : 'pb-4')}>
-            {messages.map((message, index) =>
-              message.role === 'user' ? (
+            {hiddenCount > 0 ? (
+              <div className="px-4 pb-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    // Keep the reading position: compensate for the height that
+                    // the newly inserted messages add above the viewport.
+                    const node = feed.current
+                    const before = node?.scrollHeight ?? 0
+                    setVisibleCount(count => count + PAGE_SIZE)
+                    requestAnimationFrame(() => {
+                      if (!node) return
+                      node.scrollTop += node.scrollHeight - before
+                    })
+                  }}
+                  className="min-h-9 rounded-full bg-field px-3 text-[13px] text-secondary active:opacity-60"
+                >
+                  显示更早的 {Math.min(PAGE_SIZE, hiddenCount)} 条消息（还有 {hiddenCount} 条）
+                </button>
+              </div>
+            ) : null}
+            {visible.map((message, offset) => {
+              const index = messages.length - visible.length + offset
+              return message.role === 'user' ? (
                 <UserBubble key={message.id} message={message} />
               ) : (
                 <AssistantBubble
@@ -198,8 +246,8 @@ export function ChatScreen({
                   onContinue={index === messages.length - 1 && canRetry && canContinue && !error ? continueAnswer : undefined}
                   onBranch={index === messages.length - 1 ? () => { branchConversation(active!.id, message.id); onSent() } : undefined}
                 />
-              ),
-            )}
+              )
+            })}
             {generating && progressLabel ? (
               <p role="status" className="px-4 py-2 text-[13px] text-quiet">{progressLabel}</p>
             ) : null}
@@ -298,7 +346,6 @@ export function ChatScreen({
         ) : undefined}
         context={active?.book || quote || uploading || modelStatus.state !== 'ready' || !models.length ? (
           <div className="min-w-0 space-y-1 pb-0.5">
-            <div className="px-2"><ContextLens messages={messages} book={active?.book} quote={quote} draft={draft} /></div>
             {modelStatus.state !== 'ready' || !models.length ? (
               <p role="status" className="px-2 text-[13px] text-quiet">
                 {modelStatus.state === 'loading' ? '正在连接模型…' : '模型暂不可用，点顶部模型名称可重新连接。'}
@@ -339,6 +386,20 @@ export function ChatScreen({
         onAttach={onUpload}
         enterToSend={!touch && settings.enterToSend}
         placeholder={active?.book && !messages.length ? '向这本书提问…' : active ? '继续追问…' : '问点什么…'}
+        toolbar={
+          <>
+            <button
+              type="button"
+              onClick={onOpenModels}
+              className="inline-flex min-h-9 items-center gap-1 truncate rounded-full border border-edge px-2.5 text-[13px] text-secondary active:opacity-60"
+            >
+              <span className="min-w-0 truncate">{active ? modelLabel(active.model) : modelLabel(model)}</span>
+              <Icon name="down" size={11} className="shrink-0 text-quiet" />
+            </button>
+            <span className="flex-1" />
+            <ContextLens draft={draft} quote={quote ?? undefined} />
+          </>
+        }
       />
     </div>
   )
