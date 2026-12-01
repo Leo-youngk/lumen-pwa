@@ -33,6 +33,10 @@ export interface Settings {
   enterToSend: boolean
   reasoningByModel: Record<string, string>
   outputTokenLimit: number | 'max' | 'auto'
+  /** Generative UI (Living Answers) preference. */
+  generativeUiMode?: 'auto' | 'visual-first' | 'text-only'
+  generativeUiComponents?: Record<string, boolean>
+  /** Optional conversation branching metadata is stored on Conversation. */
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -47,6 +51,12 @@ export const DEFAULT_SETTINGS: Settings = {
   enterToSend: true,
   reasoningByModel: {},
   outputTokenLimit: 'auto',
+  generativeUiMode: 'auto',
+  generativeUiComponents: {
+    lineChart: true, barChart: true, composition: true, simulator: true,
+    relationshipGraph: true, timeline: true, comparisonTable: true, quiz: true,
+    choice: true, flowchart: true, checklist: true, flashcards: true,
+  },
 }
 
 export interface BookRecord {
@@ -76,7 +86,31 @@ export interface Message {
   reasoning?: string
   incomplete?: boolean
   createdAt: number
+  requestId?: string
+  blocks?: AnswerBlock[]
 }
+
+export interface AnswerBlock {
+  kind: 'markdown' | 'ui'
+  id: string
+  text?: string
+  spec?: ValidatedBlockEnvelope
+}
+
+export type ComponentType =
+  | 'lineChart' | 'barChart' | 'composition' | 'simulator' | 'relationshipGraph'
+  | 'timeline' | 'comparisonTable' | 'quiz' | 'choice' | 'flowchart'
+  | 'checklist' | 'flashcards'
+
+export interface ValidatedBlockEnvelope {
+  version: 1
+  id: string
+  type: ComponentType
+  props: unknown
+  fallback: string
+  initialState?: Record<string, string | number | boolean | null>
+}
+
 
 export interface Conversation {
   id: string
@@ -85,6 +119,8 @@ export interface Conversation {
   messages: Message[]
   book?: BookRecord
   pinned?: boolean
+  branchOrigin?: { conversationId: string; messageId: string }
+  activeCompactId?: string
   starred?: boolean
   updatedAt: number
   createdAt: number

@@ -7,6 +7,7 @@ import { useLumen } from '@/state/LumenContext'
 import { cn } from '@/lib/cn'
 import { useIsTouch } from '@/lib/viewport'
 import { useChatDraft } from '@/hooks/useChatDraft'
+import { ContextLens } from '@/components/ContextLens'
 
 function answerContainer(node: Node | null) {
   const element = node instanceof Element ? node : node?.parentElement
@@ -36,6 +37,7 @@ export function ChatScreen({
 }: ChatScreenProps) {
   const {
     active,
+    branchConversation,
     send,
     stop,
     retry,
@@ -194,6 +196,7 @@ export function ChatScreen({
                   lineHeight={settings.lineHeight}
                   onRetry={index === messages.length - 1 && canRetry ? retry : undefined}
                   onContinue={index === messages.length - 1 && canRetry && canContinue && !error ? continueAnswer : undefined}
+                  onBranch={index === messages.length - 1 ? () => { branchConversation(active!.id, message.id); onSent() } : undefined}
                 />
               ),
             )}
@@ -295,6 +298,7 @@ export function ChatScreen({
         ) : undefined}
         context={active?.book || quote || uploading || modelStatus.state !== 'ready' || !models.length ? (
           <div className="min-w-0 space-y-1 pb-0.5">
+            <div className="px-2"><ContextLens messages={messages} book={active?.book} quote={quote} draft={draft} /></div>
             {modelStatus.state !== 'ready' || !models.length ? (
               <p role="status" className="px-2 text-[13px] text-quiet">
                 {modelStatus.state === 'loading' ? '正在连接模型…' : '模型暂不可用，点顶部模型名称可重新连接。'}
