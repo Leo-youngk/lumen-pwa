@@ -228,6 +228,8 @@ function RequestRow({
           <Detail label="未上报子请求" value={String(record.unreportedSubrequests)} />
           <Detail label="重试" value={String(record.retryCount)} />
           <Detail label="用量来源" value={record.usage.source} />
+          {record.failureCode ? <Detail label="错误代码" value={record.failureCode} /> : null}
+          {record.requestId ? <div className="col-span-2"><Detail label="请求编号" value={record.requestId} /></div> : null}
         </dl>
       ) : null}
     </div>
@@ -238,7 +240,7 @@ function Detail({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex justify-between gap-2">
       <dt className="text-quiet">{label}</dt>
-      <dd className="tabular-nums">{value}</dd>
+      <dd className="min-w-0 break-all text-right tabular-nums">{value}</dd>
     </div>
   )
 }

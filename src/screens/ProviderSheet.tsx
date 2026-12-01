@@ -7,8 +7,11 @@ import {
   describeBaseUrl,
   maskKey,
   newProviderId,
+  providerChoices,
+  providerEndpoint,
   validateBaseUrl,
   type ProviderProfile,
+  type ProviderProtocol,
 } from '@/lib/providers'
 import { cn } from '@/lib/cn'
 
@@ -52,9 +55,9 @@ export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () =>
                   <div key={profile.id}>
                     <Row
                       icon="provider"
-                      label={profile.name || describeBaseUrl(profile.baseUrl)}
+                      label={profile.name || describeBaseUrl(providerEndpoint(profile.baseUrl, profile.protocol))}
                       detail={[
-                        describeBaseUrl(profile.baseUrl),
+                        describeBaseUrl(providerEndpoint(profile.baseUrl, profile.protocol)),
                         profile.probe ? (profile.probe.ok ? `${profile.probe.modelCount} 个模型` : '上次测试失败') : '尚未测试',
                       ].join(' · ')}
                       value={active ? '使用中' : undefined}
@@ -96,7 +99,8 @@ export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () =>
         </div>
       </Sheet>
 
-      <ProviderEditor
+      {editing ? <ProviderEditor
+        key={editing.id}
         profile={editing}
         onClose={() => setEditing(null)}
         onSave={profile => {
@@ -104,7 +108,7 @@ export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () =>
           setEditing(null)
         }}
         onTest={testProvider}
-      />
+      /> : null}
 
       <Sheet open={Boolean(confirmDelete)} title="删除服务" onClose={() => setConfirmDelete(null)}>
         <div className="space-y-3 pb-2">
@@ -136,38 +140,34 @@ function ProviderEditor({
   onSave,
   onTest,
 }: {
-  profile: ProviderProfile | null
+  profile: ProviderProfile
   onClose: () => void
   onSave: (profile: ProviderProfile) => void
   onTest: (profile: ProviderProfile) => Promise<{ ok: boolean; message: string; count: number }>
 }) {
-  const [name, setName] = useState('')
-  const [baseUrl, setBaseUrl] = useState('')
-  const [apiKey, setApiKey] = useState('')
+  const [name, setName] = useState(profile.name)
+  const [baseUrl, setBaseUrl] = useState(profile.baseUrl)
+  const [apiKey, setApiKey] = useState(profile.apiKey)
+  const [protocol, setProtocol] = useState<ProviderProtocol>(profile.protocol ?? 'auto')
+  const [modelId, setModelId] = useState(profile.modelId ?? '')
+  const [probe, setProbe] = useState(profile.probe)
   const [message, setMessage] = useState('')
   const [testing, setTesting] = useState(false)
-  const [seed, setSeed] = useState<string | null>(null)
 
-  // Reset the fields when a different profile is opened.
-  if (profile && seed !== profile.id) {
-    setSeed(profile.id)
-    setName(profile.name)
-    setBaseUrl(profile.baseUrl)
-    setApiKey(profile.apiKey)
-    setMessage('')
-  }
-
-  if (!profile) return null
-
-  // A local binding keeps the narrowing inside the handlers below.
-  const current: ProviderProfile = profile
-  const invalid = validateBaseUrl(baseUrl)
+  const effectiveBase = providerEndpoint(baseUrl, protocol)
+  const invalid = validateBaseUrl(effectiveBase)
+  const missingKey = Boolean(effectiveBase && !apiKey.trim())
+  const canCheck = !invalid && !missingKey
+  const modified = baseUrl.trim() !== profile.baseUrl || apiKey.trim() !== profile.apiKey
+    || protocol !== (profile.protocol ?? 'auto') || modelId.trim() !== (profile.modelId ?? '')
+  const fields = { baseUrl: baseUrl.trim(), apiKey: apiKey.trim().replace(/^Bearer\s+/i, ''), protocol, modelId: modelId.trim() || undefined }
 
   async function runTest() {
-    if (testing || invalid) return
+    if (testing || !canCheck) return
     setTesting(true)
-    setMessage('正在连接…')
-    const result = await onTest({ ...current, baseUrl, apiKey })
+    setMessage('正在获取模型并测试回复…')
+    const result = await onTest({ ...profile, ...fields })
+    setProbe({ ok: result.ok, at: Date.now(), message: result.message, modelCount: result.count })
     setTesting(false)
     setMessage(result.message)
   }
@@ -179,23 +179,23 @@ function ProviderEditor({
     }
     // An empty key is allowed only for the server-side endpoint, where the
     // Worker holds its own secret.
-    if (baseUrl.trim() && !apiKey.trim()) {
+    if (missingKey) {
       setMessage('自定义接口需要填写 API Key。')
       return
     }
     onSave({
-      ...current,
-      name: name.trim() || (baseUrl.trim() ? '自定义接口' : 'OpenCode Go'),
-      baseUrl: baseUrl.trim(),
-      apiKey: apiKey.trim().replace(/^Bearer\s+/i, ''),
-      kind: baseUrl.trim() ? 'custom' : 'opencode-go',
+      ...profile,
+      ...fields,
+      name: name.trim() || (protocol !== 'auto' ? providerChoices[protocol].label : effectiveBase ? '自定义接口' : 'OpenCode Go'),
+      kind: effectiveBase ? 'custom' : 'opencode-go',
       updatedAt: Date.now(),
+      probe: message && probe ? probe : modified ? undefined : profile.probe,
     })
   }
 
   return (
     <Sheet open title={profile.name ? '编辑服务' : '添加服务'} onClose={onClose}>
-      <div className="space-y-4 pb-2">
+      <div className="space-y-4 pb-2" onChange={() => setMessage('')}>
         <label className="block">
           <span className="section-label mb-1.5 block">名称</span>
           <input
@@ -207,12 +207,24 @@ function ProviderEditor({
           />
         </label>
         <label className="block">
+          <span className="section-label mb-1.5 block">API 协议</span>
+          <select
+            value={protocol}
+            onChange={event => setProtocol(event.target.value as ProviderProtocol)}
+            disabled={testing}
+            className="h-11 w-full rounded-[11px] bg-field px-3 text-[16px]"
+          >
+            {Object.entries(providerChoices).map(([id, choice]) => <option key={id} value={id}>{choice.label}</option>)}
+          </select>
+        </label>
+        <label className="block">
           <span className="section-label mb-1.5 block">接口地址</span>
           <input
             type="url"
             value={baseUrl}
             onChange={event => setBaseUrl(event.target.value)}
-            placeholder="留空使用 OpenCode Go 默认端点"
+            placeholder={providerChoices[protocol].base || '留空使用 OpenCode Go'}
+            disabled={testing}
             autoCapitalize="none"
             autoCorrect="off"
             spellCheck={false}
@@ -228,20 +240,36 @@ function ProviderEditor({
           <input
             type="password"
             value={apiKey}
+            disabled={testing}
             onChange={event => setApiKey(event.target.value)}
             autoComplete="off"
             className="h-11 w-full rounded-[11px] bg-field px-3 text-[16px] outline-none"
           />
         </label>
 
+        <label className="block">
+          <span className="section-label mb-1.5 block">模型 ID</span>
+          <input
+            type="text"
+            value={modelId}
+            onChange={event => setModelId(event.target.value)}
+            placeholder="留空自动获取模型"
+            maxLength={256}
+            autoCapitalize="none"
+            spellCheck={false}
+            disabled={testing}
+            className="h-11 w-full rounded-[11px] bg-field px-3 text-[16px] outline-none placeholder:text-quiet"
+          />
+        </label>
+
         <button
           type="button"
           onClick={() => void runTest()}
-          disabled={testing || Boolean(invalid)}
+          disabled={testing || !canCheck}
           className="flex w-full items-center justify-center gap-2 rounded-[12px] bg-field py-3 text-[15px] font-medium disabled:text-quiet"
         >
           {testing ? <Icon name="refresh" size={16} className="animate-spin" /> : null}
-          测试连接并拉取模型
+          测试模型回复
         </button>
 
         {message ? (
@@ -251,13 +279,13 @@ function ProviderEditor({
         <button
           type="button"
           onClick={save}
+          disabled={testing}
           className="w-full rounded-[14px] bg-brand py-3.5 text-center text-[17px] text-brand-contrast active:opacity-80"
         >
           保存
         </button>
         <p className="text-[12.5px] leading-relaxed text-quiet">
-          连接测试只验证模型列表是否可读，不代表生成质量。测试失败不会覆盖已保存的配置。
-          地址留空时请求发给 Lumen 的 Worker，由服务端密钥代发。
+          测试会发送一条简短消息，可能消耗少量 Token。服务不提供模型列表时，可手动填模型 ID。
         </p>
       </div>
     </Sheet>

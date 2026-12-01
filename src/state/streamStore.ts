@@ -54,6 +54,10 @@ export function readStreamText(id: string): string | null {
   return entries.get(id)?.text ?? null
 }
 
+export function readStreamReasoning(id: string): string | null {
+  return entries.get(id)?.reasoning ?? null
+}
+
 export function readStream(id: string): StreamSnapshot {
   return entries.get(id) ?? EMPTY
 }

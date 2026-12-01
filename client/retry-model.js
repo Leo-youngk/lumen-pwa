@@ -18,17 +18,22 @@ function waitForRetry(ms, signal) {
 }
 
 export async function retryModel(task, signal, { canRetry, onRetry } = {}) {
-  signal.throwIfAborted()
-  try {
-    return await task()
-  } catch (error) {
+  let attempts = 0
+  for (;;) {
     signal.throwIfAborted()
-    if (!transientCodes.has(error?.code) || canRetry?.(error) === false) throw error
-    const delay = Math.max(error.code === 'rate_limit' ? 2000 : 650, error.retryAfterMs ?? 0)
-    if (delay > 10_000) throw error
-    onRetry?.()
-    await waitForRetry(delay, signal)
-    signal.throwIfAborted()
-    return task()
+    try {
+      return await task()
+    } catch (error) {
+      signal.throwIfAborted()
+      const code = error?.code
+      const retryLimit = code === 'rate_limit' || code === 'upstream_unavailable' ? 2 : 1
+      if (attempts >= retryLimit || !transientCodes.has(code) || canRetry?.(error) === false) throw error
+      const baseDelay = code === 'rate_limit' ? 2000 : 650
+      const delay = Math.max(baseDelay * (2 ** attempts), error.retryAfterMs ?? 0)
+      if (delay > 10_000) throw error
+      attempts += 1
+      onRetry?.()
+      await waitForRetry(delay, signal)
+    }
   }
 }

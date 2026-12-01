@@ -39,6 +39,8 @@ export interface RequestMetrics {
   noteCacheHit?: number
   noteCacheEligible?: number
   retryCount: number
+  failureCode?: string
+  requestId?: string
 }
 
 const METRICS_KEY = 'lumen.metrics.v1'

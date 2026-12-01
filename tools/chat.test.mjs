@@ -299,3 +299,156 @@ test('deployment enables real incoming Request.signal cancellation', async () =>
   const config = await readFile('wrangler.example.jsonc', 'utf8')
   assert.match(config, /"enable_request_signal"/)
 })
+
+test('native Gemini discovers paginated chat models and streams text, thoughts, and usage', async t => {
+  const headers = {
+    ...await loginHeaders(), 'X-Api-Key': 'gemini-fixture',
+    'X-Api-Base': 'https://generativelanguage.googleapis.com/v1beta',
+  }
+  let catalogRequests = 0
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.headers['x-goog-api-key'], 'gemini-fixture')
+    assert.equal(options.headers.Authorization, undefined)
+    const parsed = new URL(url)
+    assert.equal(parsed.searchParams.has('key'), false)
+    if (options.method !== 'POST') {
+      assert.equal(parsed.pathname, '/v1beta/models')
+      catalogRequests++
+      if (!parsed.searchParams.has('pageToken')) return Response.json({
+        models: [{ name: 'models/embedding', supportedGenerationMethods: ['embedContent'] }],
+        nextPageToken: 'next',
+      })
+      assert.equal(parsed.searchParams.get('pageToken'), 'next')
+      return Response.json({ models: [{
+        name: 'models/gemini-fixture', displayName: 'Gemini fixture',
+        supportedGenerationMethods: ['generateContent'], inputTokenLimit: 1000, outputTokenLimit: 250,
+      }] })
+    }
+    assert.equal(parsed.pathname, '/v1beta/models/gemini-fixture:streamGenerateContent')
+    assert.equal(parsed.searchParams.get('alt'), 'sse')
+    const body = JSON.parse(options.body)
+    assert.equal(body.systemInstruction.parts[0].text, '系统指令')
+    assert.deepEqual(body.contents.map(item => item.role), ['user', 'model', 'user'])
+    assert.equal(body.generationConfig.maxOutputTokens, 96)
+    return new Response(chunks(
+      frame({ candidates: [{ index: 0, content: { parts: [{ text: '思考', thought: true }, { text: '正' }] } }] })
+      + frame({ candidates: [{ index: 0, content: { parts: [{ text: '文' }] }, finishReason: 'STOP' }] })
+      + frame({ usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 2, thoughtsTokenCount: 4, cachedContentTokenCount: 8, totalTokenCount: 56 } }),
+    ), { headers: { 'content-type': 'text/event-stream' } })
+  })
+  const models = await worker.fetch(new Request('https://test.local/api/models', { headers }), env)
+  assert.equal(models.status, 200)
+  assert.deepEqual((await models.json()).data, [{
+    id: 'gemini-fixture', name: 'Gemini fixture', type: 'chat', recommended_api: 'gemini',
+    limit: { input: 1000, context: 1250, output: 250 },
+  }])
+  assert.equal(catalogRequests, 2)
+  const response = await send(headers, {
+    model: 'models/gemini-fixture', system: '系统指令', max_tokens: 96, messages: [
+      ...question.messages, { role: 'assistant', content: '上一轮正文' }, { role: 'user', content: '继续' },
+    ],
+  })
+  const body = await response.text()
+  assert.match(response.headers.get('X-Lumen-Request-Id'), /^[\da-f-]{36}$/)
+  assert.match(body, /"type":"reasoning","text":"思考"/)
+  assert.match(body, /"type":"text","text":"正"/)
+  assert.match(body, /"type":"text","text":"文"/)
+  assert.match(body, /"input":50,"output":6,"total":56,"cacheReadInput":8/)
+  assert.doesNotMatch(body, /"type":"error"/)
+})
+
+test('Gemini safety and exhausted output have distinct outcomes, with partial text retained', async t => {
+  const headers = { ...await loginHeaders(), 'X-Api-Protocol': 'gemini' }
+  let reason = 'SAFETY'
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    frame({ candidates: [{ content: { parts: [{ text: 'partial' }] }, finishReason: reason }] }),
+  ))
+  for (const [ending, code] of [['SAFETY', 'content_filter'], ['MAX_TOKENS', 'output_limit']]) {
+    reason = ending
+    const result = await (await send(headers, { ...question, model: 'gemini-4-argon' })).text()
+    assert.match(result, /"type":"text","text":"partial"/)
+    assert.match(result, new RegExp('"code":"' + code + '"'))
+  }
+})
+
+test('explicit service protocol wins over a stale model hint, and Responses recovers a missing delta', async t => {
+  const headers = { ...await loginHeaders(), 'X-Api-Key': 'gateway-fixture',
+    'X-Api-Base': 'https://gateway.example/v1/responses', 'X-Api-Protocol': 'responses' }
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://gateway.example/v1/responses')
+    assert.equal(options.headers.Authorization, 'Bearer gateway-fixture')
+    assert.deepEqual(JSON.parse(options.body).input, question.messages)
+    return new Response(frame({ type: 'response.completed', response: {
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }],
+      usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+    } }))
+  })
+  const result = await (await send(headers, { ...question, provider_protocol: 'chat-completions' })).text()
+  assert.match(result, /"type":"text","text":"OK"/)
+  assert.doesNotMatch(result, /"type":"error"/)
+})
+
+test('direct Anthropic uses its key and version headers and accepts a complete JSON reply', async t => {
+  const headers = { ...await loginHeaders(), 'X-Api-Key': 'anthropic-fixture', 'X-Api-Base': 'https://api.anthropic.com' }
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://api.anthropic.com/v1/messages')
+    assert.equal(options.headers['x-api-key'], 'anthropic-fixture')
+    assert.match(options.headers['anthropic-version'], /^\d{4}-\d{2}-\d{2}$/)
+    assert.equal(options.headers.Authorization, undefined)
+    assert.equal(JSON.parse(options.body).max_tokens, 4096)
+    return Response.json({ type: 'message', stop_reason: 'end_turn', content: [{ type: 'text', text: 'OK' }] })
+  })
+  const result = await (await send(headers, question)).text()
+  assert.match(result, /"type":"text","text":"OK"/)
+  assert.doesNotMatch(result, /"type":"error"/)
+})
+
+test('rejected compatibility parameters are repaired before a generation begins', async t => {
+  const headers = { ...await loginHeaders(), 'X-Api-Key': 'gateway-fixture', 'X-Api-Base': 'https://gateway.example/v1' }
+  const bodies = []
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const body = JSON.parse(options.body)
+    bodies.push(body)
+    if (body.stream_options) return Response.json({ error: { param: 'stream_options', message: 'Unsupported parameter' } }, { status: 400 })
+    if (body.max_tokens) return Response.json({ error: { message: 'Unsupported parameter max_tokens. Use max_completion_tokens instead.' } }, { status: 400 })
+    if (body.max_completion_tokens > 8192) return Response.json({ error: { message: 'max_completion_tokens must be <= 8192.' } }, { status: 400 })
+    return Response.json({ choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }] })
+  })
+  const result = await (await send(headers, { ...question, max_tokens: 130_000 })).text()
+  assert.equal(bodies.length, 4)
+  assert.equal(bodies.at(-1).max_completion_tokens, 8192)
+  assert.match(result, /"type":"text","text":"OK"/)
+  assert.doesNotMatch(result, /"type":"error"/)
+})
+
+test('SSE overloads are retryable and correlated with the Worker request', async t => {
+  const headers = await loginHeaders()
+  const upstream = () => new Response(frame({ error: { type: 'ServiceUnavailable', message: 'temporary' } }))
+  t.mock.method(globalThis, 'fetch', upstream)
+  const response = await send(headers, question)
+  const correlation = response.headers.get('X-Lumen-Request-Id')
+  t.mock.method(globalThis, 'fetch', async () => response)
+  await assert.rejects(new LumenClient().chat(question, () => {}), {
+    code: 'upstream_unavailable', status: 503, requestId: correlation,
+  })
+})
+
+test('short overloads back off twice, while a started reply is never restarted', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const controller = new AbortController()
+  let calls = 0
+  const task = async () => {
+    if (++calls <= 2) throw Object.assign(new Error('busy'), { code: 'upstream_unavailable' })
+    return 'done'
+  }
+  const pending = retryModel(task, controller.signal)
+  await settle()
+  t.mock.timers.tick(650)
+  await settle()
+  t.mock.timers.tick(1300)
+  assert.equal(await pending, 'done')
+  assert.equal(calls, 3)
+  calls = 0
+  await assert.rejects(retryModel(task, controller.signal, { canRetry: () => false }), { code: 'upstream_unavailable' })
+  assert.equal(calls, 1)
+})

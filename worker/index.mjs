@@ -1,6 +1,6 @@
 import { handleEpub } from './epub.mjs';
 import { createParser } from 'eventsource-parser';
-import { goBaseUrl, isOpenCodeGo, providerRoute, providerReasoningParams, providerChatUrl, providerModelsUrl, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
+import { goBaseUrl, isOpenCodeGo, providerRoute, providerProtocol, providerReasoningParams, providerChatUrl, providerModelsUrl, providerAuthHeaders, isDirectOpenAi, geminiThinkingConfig, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
 
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
@@ -165,34 +165,73 @@ class ChatFailure extends Error {
   }
 }
 function providerFailure(data, status, retryAfter) {
-  const detail = data?.response?.error ?? data?.error ?? data;
-  const message = typeof detail === "string" ? detail : detail?.message;
-  const code = detail?.code ?? detail?.type ?? data?.response?.incomplete_details?.reason;
-  if (status === 401 || status === 403) {
-    return new ChatFailure("模型服务拒绝了请求，请检查 API Key 或模型权限。", "provider_auth");
+  const detail = data?.response?.error ?? data?.error ?? data
+  const message = typeof detail === 'string' ? detail : detail?.message
+  const rawCode = String(detail?.code ?? detail?.status ?? detail?.type ?? data?.response?.incomplete_details?.reason ?? '')
+  const code = rawCode.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
+  const http = status ?? (typeof detail?.code === 'number' ? detail.code : undefined)
+  if (/insufficient_quota|quota_exceeded|usage_limit_reached|billing_hard_limit/.test(code)) {
+    return new ChatFailure('该模型的使用额度已用完，请检查额度或选择其他模型。', 'provider_quota', 429)
   }
-  if (/insufficient_quota|quota_exceeded|usage_limit_reached/i.test(code ?? "")) {
-    return new ChatFailure("该模型的使用额度已用完，请检查额度或选择其他模型。", "provider_quota");
+  if (http === 401 || http === 403 || /auth(?:entication)?_error|unauthenticated|permission_denied|invalid_api_key|entitlement/.test(code)) {
+    return new ChatFailure('模型服务拒绝了请求，请检查 API Key 或模型权限。', 'provider_auth')
   }
-  if (status === 429 || /rate_limit|too_many_requests/i.test(code ?? "")) {
+  if (http === 429 || /rate_limit|too_many_requests|resource_exhausted/.test(code)) {
     const ms = !retryAfter ? undefined : /^\d+$/.test(retryAfter)
-      ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
-    return new ChatFailure("模型服务请求过多，请稍等片刻。", "rate_limit", 429,
-      Number.isFinite(ms) ? Math.max(0, ms) : undefined);
+      ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()
+    return new ChatFailure('模型服务请求过多，请稍等片刻。', 'rate_limit', 429,
+      Number.isFinite(ms) ? Math.max(0, ms) : undefined)
   }
-  if (status === 413 || /context[_ ](?:length|window)|input[_ ]too[_ ]large|too many input tokens/i.test((code ?? "") + " " + (message ?? ""))) {
-    return new ChatFailure("这次输入超过了模型可处理的上下文。", "context_limit", 413);
+  if (http === 413 || /context[_ ](?:length|window)|input[_ ]too[_ ]large|too many input tokens/i.test(code + ' ' + (message ?? ''))) {
+    return new ChatFailure('这次输入超过了模型可处理的上下文。', 'context_limit', 413)
   }
-  if (status === 408 || status === 504 || /timeout/i.test(code ?? "")) {
-    return new ChatFailure("模型服务等待超时。", "upstream_timeout", 504);
+  if (http === 408 || http === 504 || /timeout|deadline_exceeded/.test(code)) {
+    return new ChatFailure('模型服务等待超时。', 'upstream_timeout', 504)
   }
-  if (status >= 500 || /overloaded|server_error|service_unavailable/i.test(code ?? "")) {
-    return new ChatFailure("模型服务暂时繁忙，请稍后重试。", "upstream_unavailable", 503);
+  if (http >= 500 || /overload|server_error|unavailable|internal(?:_error)?$/.test(code)) {
+    return new ChatFailure('模型服务暂时繁忙，请稍后重试。', 'upstream_unavailable', 503)
   }
-  return new ChatFailure(typeof message === "string" && message.trim()
-    ? message.slice(0, 350) : status ? "模型服务未完成这次回答（HTTP " + status + "）。" : "模型服务未完成这次回答。",
-    "upstream_error", status);
+  if (http === 404 || /model_not_found/.test(code)) {
+    return new ChatFailure('模型或推理接口不存在，请检查模型 ID、接口地址和协议。', 'provider_not_found', 404)
+  }
+  if (/content_filter|safety/.test(code)) {
+    return new ChatFailure('模型服务因内容限制中止了回答。', 'content_filter')
+  }
+  return new ChatFailure(typeof message === 'string' && message.trim()
+    ? message.slice(0, 350) : http ? '模型服务未完成这次回答（HTTP ' + http + '）。' : '模型服务未完成这次回答。',
+    'upstream_error', http)
 }
+
+function compatiblePayload(body, detail) {
+  const copy = { ...body }
+  const unsupported = /unsupported|not (?:supported|allowed|permitted)|unknown|unrecognized|unexpected|extra inputs/i.test(detail)
+  if (copy.stream_options && /stream_options|include_usage/i.test(detail)) {
+    delete copy.stream_options
+  } else if (copy.max_tokens !== undefined && /max_completion_tokens/i.test(detail)
+      && /use|instead|unsupported|not supported/i.test(detail)) {
+    copy.max_completion_tokens = copy.max_tokens
+    delete copy.max_tokens
+  } else if (unsupported && copy.max_completion_tokens !== undefined && /max_completion_tokens/i.test(detail)) {
+    copy.max_tokens = copy.max_completion_tokens
+    delete copy.max_completion_tokens
+  } else {
+    const outputLimit = /(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens)[^\n]{0,120}?(?:<=|at most|maximum(?: of)?|less than or equal to)\s*[:=]?\s*(\d+)/i.exec(detail)
+    if (outputLimit) {
+      const key = ['max_tokens', 'max_completion_tokens', 'max_output_tokens', 'maxOutputTokens']
+        .find(name => name.toLowerCase() === outputLimit[0].match(/^\w+/)[0].toLowerCase())
+      const max = Number(outputLimit[1])
+      if (key === 'maxOutputTokens' && max >= 16 && max < copy.generationConfig?.[key]) {
+        copy.generationConfig = { ...copy.generationConfig, [key]: max }
+      } else if (key && max >= 16 && max < copy[key]) {
+        copy[key] = max
+      } else return
+    } else if (unsupported && copy.temperature !== undefined && /temperature/i.test(detail)) {
+      delete copy.temperature
+    } else return
+  }
+  return copy
+}
+
 function withDeadline(work, ms, onTimeout) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => resolve(onTimeout), ms);
@@ -207,12 +246,6 @@ function withDeadline(work, ms, onTimeout) {
   });
 }
 __name(withDeadline, "withDeadline");
-async function keyFingerprint(key) {
-  if (!key) return "none";
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
-  return [...new Uint8Array(digest).slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-__name(keyFingerprint, "keyFingerprint");
 function diag(event, data) {
   console.log(`[diag] ${event} ${JSON.stringify(data)}`);
 }
@@ -236,6 +269,7 @@ function upstreamBaseUrl(request, env) {
   } catch {
     return { baseUrl: fallback, source: "server", error: "\u63A5\u53E3\u5730\u5740\u4E0D\u662F\u5408\u6CD5\u7684 URL\u3002" };
   }
+  if (parsed.username || parsed.password) return { baseUrl: fallback, source: "server", error: "接口地址不能包含登录凭据。" };
   if (parsed.protocol !== "https:") return { baseUrl: fallback, source: "server", error: "\u63A5\u53E3\u5730\u5740\u5FC5\u987B\u662F https\u3002" };
   const host = parsed.hostname.toLowerCase();
   const isPrivate = host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal") || /^(\[)?::1(\])?$/.test(host) || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
@@ -243,21 +277,13 @@ function upstreamBaseUrl(request, env) {
   return { baseUrl: `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, ""), source: "client", error: null };
 }
 __name(upstreamBaseUrl, "upstreamBaseUrl");
-async function handleLog(request) {
-  let payload;
-  try {
-    payload = await request.json();
-  } catch {
-    return json({ error: "\u8BF7\u6C42\u4F53\u4E0D\u662F\u6709\u6548 JSON\u3002" }, 400);
-  }
-  diag("client", { ua: request.headers.get("User-Agent")?.slice(0, 120) ?? "", payload });
-  return json({ ok: true });
+function handleLog() {
+  // Retain the legacy client's endpoint without logging arbitrary user content.
+  return json({ ok: true })
 }
-__name(handleLog, "handleLog");
 async function handleChat(request, env) {
   const startedAt = Date.now();
   const { key: apiKey, source: keySource } = upstreamApiKey(request, env);
-  const keyId = await keyFingerprint(apiKey);
   if (!apiKey) {
     diag("chat.no-key", { keySource });
     return json({ error: "\u670D\u52A1\u7AEF\u8FD8\u6CA1\u6709\u914D\u7F6E OPENCODE_GO_API_KEY\uFF0C\u6216\u672A\u5728\u8BF7\u6C42\u5934\u4E2D\u643A\u5E26 X-Api-Key\u3002" }, 503);
@@ -285,75 +311,87 @@ async function handleChat(request, env) {
     return json({ error: baseUrlError }, 400);
   }
   const model = typeof payload.model === "string" && payload.model.trim() ? payload.model.trim() : env.OPENCODE_GO_MODEL || "deepseek-v4-pro";
-  const lowerModel = model.toLowerCase();
-  const endpointPath = providerRoute(baseUrl, lowerModel, payload.provider_protocol);
-  const usesAnthropicEndpoint = endpointPath === "/messages";
-  const usesResponses = endpointPath === "/responses";
-  const modelSupportsReasoning = supportsReasoning(model);
+  if (model.length > 256) return json({ error: '模型 ID 太长。' }, 400)
+  const serviceProtocol = request.headers.get('X-Api-Protocol')
+  const endpointPath = providerRoute(baseUrl, model, payload.provider_protocol, serviceProtocol)
+  const usesAnthropicEndpoint = endpointPath === '/messages'
+  const usesResponses = endpointPath === '/responses'
+  const usesGemini = endpointPath === ':streamGenerateContent'
+  const modelSupportsReasoning = supportsReasoning(model)
   const maxTokens = Number.isSafeInteger(payload.max_tokens) && payload.max_tokens > 0
     ? payload.max_tokens
-    : void 0;
-  const reasoningParams = providerReasoningParams(endpointPath, payload.reasoning_effort, maxTokens ?? 65536);
-  const openAiMessages = [
-    // OpenAI 兼容端点用 system 角色；Anthropic 兼容端点用顶层 system 字段（见下）。
-    ...system ? [{ role: "system", content: system }] : [],
-    ...messages.map((message) => ({
-      role: message.role,
-      content: message.content,
-      ...modelSupportsReasoning && message.role === "assistant" && message.reasoning_content ? { reasoning_content: message.reasoning_content } : {}
-    }))
-  ];
-  const firstUserIndex = messages.findIndex((message) => message.role === "user");
-  const anthropicRaw = messages.slice(firstUserIndex === -1 ? messages.length : firstUserIndex).map(({ role, content }) => ({ role, content }));
-  const anthropicMessages = [];
-  for (const message of anthropicRaw) {
-    const last = anthropicMessages[anthropicMessages.length - 1];
-    if (last && last.role === message.role) last.content += "\n\n" + message.content;
-    else anthropicMessages.push({ ...message });
+    : undefined
+  const reasoningParams = usesGemini ? {} : providerReasoningParams(endpointPath, payload.reasoning_effort, maxTokens ?? 4096)
+  const temperature = typeof payload.temperature === 'number' && Number.isFinite(payload.temperature) ? payload.temperature : undefined
+  let upstreamBody
+  if (usesAnthropicEndpoint || usesGemini) {
+    const formatted = []
+    for (const { role, content } of messages) {
+      if (!formatted.length && role === 'assistant') continue
+      const last = formatted.at(-1)
+      if (last?.role === role) last.content += '\n\n' + content
+      else formatted.push({ role, content })
+    }
+    if (!formatted.length) return json({ error: '至少需要一条 user 消息。' }, 400)
+    if (usesGemini) {
+      const thinkingConfig = geminiThinkingConfig(model, payload.reasoning_effort)
+      upstreamBody = {
+        contents: formatted.map(({ role, content }) => ({
+          role: role === 'assistant' ? 'model' : 'user', parts: [{ text: content }],
+        })),
+        ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+        generationConfig: {
+          ...(maxTokens ? { maxOutputTokens: maxTokens } : {}),
+          ...(thinkingConfig ? { thinkingConfig } : {}),
+          ...(temperature === undefined ? {} : { temperature: Math.min(2, Math.max(0, temperature)) }),
+        },
+      }
+    } else {
+      upstreamBody = {
+        model, messages: formatted, ...(system ? { system } : {}),
+        max_tokens: maxTokens ?? 4096, ...reasoningParams,
+        ...(temperature === undefined || reasoningParams.thinking?.type === 'enabled'
+          ? {} : { temperature: Math.min(1, Math.max(0, temperature)) }),
+        stream: true,
+      }
+    }
+  } else if (usesResponses) {
+    upstreamBody = {
+      model,
+      input: messages.map(({ role, content }) => ({ role, content })),
+      ...(system ? { instructions: system } : {}),
+      max_output_tokens: Math.max(16, maxTokens ?? 8192),
+      ...(isDirectOpenAi(baseUrl) ? { store: false } : {}),
+      ...reasoningParams,
+      stream: true,
+    }
+  } else {
+    const useCompletionLimit = isDirectOpenAi(baseUrl)
+    upstreamBody = {
+      model,
+      messages: [
+        ...(system ? [{ role: 'system', content: system }] : []),
+        ...messages.map(({ role, content, reasoning_content }) => ({
+          role, content,
+          ...(modelSupportsReasoning && role === 'assistant' && reasoning_content ? { reasoning_content } : {}),
+        })),
+      ],
+      stream: true,
+      stream_options: { include_usage: true },
+      ...(!payload.reasoning_effort && modelSupportsReasoning && typeof payload.reasoning === 'boolean' ? { reasoning: payload.reasoning } : {}),
+      ...reasoningParams,
+      ...(temperature === undefined ? {} : { temperature }),
+      ...(maxTokens === undefined ? {} : { [useCompletionLimit ? 'max_completion_tokens' : 'max_tokens']: maxTokens }),
+    }
   }
-  if (usesAnthropicEndpoint && !anthropicMessages.length) return json({ error: "\u81F3\u5C11\u9700\u8981\u4E00\u6761 user \u6D88\u606F\u3002" }, 400);
-  const upstreamBody = usesAnthropicEndpoint ? JSON.stringify({
-    model,
-    messages: anthropicMessages,
-    ...system ? { system } : {},
-    max_tokens: maxTokens ?? 65536,
-    ...reasoningParams,
-    // Anthropic 兼容端点只接受 0~1 的温度；开启思考时通常要求不传温度，这里只做钳制。
-    ...typeof payload.temperature === "number" ? { temperature: Math.min(1, Math.max(0, payload.temperature)) } : {},
-    stream: true
-  }) : usesResponses ? JSON.stringify({
-    model,
-    input: openAiMessages.filter(message => message.role !== "system").map(({ role, content }) => ({ role, content })),
-    ...(system ? { instructions: system } : {}),
-    max_output_tokens: Math.max(16, maxTokens ?? 8192),
-    ...reasoningParams,
-    stream: true
-  }) : JSON.stringify({
-    model,
-    messages: openAiMessages,
-    stream: true,
-    stream_options: { include_usage: true },
-    // reasoning 仅对支持的模型透传：true 开启思考，false 显式关闭。
-    ...!payload.reasoning_effort && modelSupportsReasoning && typeof payload.reasoning === "boolean" ? { reasoning: payload.reasoning } : {},
-    ...reasoningParams,
-    ...typeof payload.temperature === "number" ? { temperature: payload.temperature } : {},
-    ...maxTokens === void 0 ? {} : { max_tokens: maxTokens }
-  });
-  const totalChars = messages.reduce((sum, message) => sum + message.content.length, 0);
-  diag("chat.request", {
-    model,
-    endpoint: endpointPath,
-    baseUrl,
-    baseUrlSource,
-    keySource,
-    keyId,
-    messages: messages.length,
-    totalChars,
-    systemChars: system.length,
-    temperature: payload.temperature,
-    maxTokens: payload.max_tokens,
-    reasoning: payload.reasoning_effort ?? payload.reasoning
-  });
+  const requestId = crypto.randomUUID()
+  const protocol = usesGemini ? 'gemini' : usesAnthropicEndpoint ? 'messages' : usesResponses ? 'responses' : 'chat-completions'
+  const totalChars = messages.reduce((sum, message) => sum + message.content.length, 0)
+  diag('chat.request', {
+    requestId, protocol, keySource, baseUrlSource, messages: messages.length,
+    model: /^[A-Za-z0-9._/:-]+$/.test(model) ? model : undefined,
+    totalChars, systemChars: system.length, maxTokens,
+  })
   const upstreamController = new AbortController();
   const abortUpstream = () => upstreamController.abort(request.signal.reason);
   request.signal.addEventListener("abort", abortUpstream, { once: true });
@@ -384,7 +422,7 @@ async function handleChat(request, env) {
   }, HEARTBEAT_MS);
   const connectionTimer = setTimeout(
     () => upstreamController.abort(new DOMException("连接模型服务超时。", "TimeoutError")),
-    FIRST_BYTE_TIMEOUT_MS,
+    firstContentTimeout,
   );
   void writer.closed.catch(() => {
     upstreamController.abort();
@@ -393,6 +431,7 @@ async function handleChat(request, env) {
 
   void (async () => {
     let receivedText = 0;
+    let hasVisibleText = false;
     let receivedReasoning = 0;
     let eventCount = 0;
     let failure;
@@ -402,32 +441,44 @@ async function handleChat(request, env) {
     let truncated = false;
     let pending = [];
     let eof = false;
+    let upstreamStatus, headersMs, firstTextMs;
+    let canceled = false;
     try {
       upstreamController.signal.throwIfAborted();
-      const sessionHeaders = providerSessionHeaders(baseUrl, payload.session_id);
-      const fetchUpstream = body => fetch(providerChatUrl(baseUrl, endpointPath), {
-        redirect: "manual",
-        method: "POST",
+      const sessionHeaders = providerSessionHeaders(baseUrl, payload.session_id)
+      const upstreamUrl = providerChatUrl(baseUrl, endpointPath, model)
+      const fetchUpstream = body => fetch(upstreamUrl, {
+        redirect: 'manual',
+        method: 'POST',
         headers: {
-          Authorization: "Bearer " + apiKey,
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-          ...sessionHeaders
+          ...providerAuthHeaders(baseUrl, protocol, apiKey),
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          ...sessionHeaders,
         },
-        body,
-        signal: upstreamController.signal
-      });
-      let upstream = await fetchUpstream(upstreamBody);
-      let detail;
-      if (endpointPath === "/chat/completions" && [400, 422].includes(upstream.status)) {
-        detail = await upstream.text();
-        if (/stream_options|include_usage/i.test(detail)) {
-          const retryBody = JSON.parse(upstreamBody);
-          delete retryBody.stream_options;
-          upstream = await fetchUpstream(JSON.stringify(retryBody));
-          detail = undefined;
-        }
+        body: JSON.stringify(body),
+        signal: upstreamController.signal,
+      })
+      let upstream = await fetchUpstream(upstreamBody)
+      let detail
+      const signature = body => JSON.stringify([
+        body.stream_options, body.max_tokens, body.max_completion_tokens, body.max_output_tokens,
+        body.generationConfig?.maxOutputTokens, body.temperature,
+      ])
+      const sent = new Set([signature(upstreamBody)])
+      for (let adjustment = 0; adjustment < 3 && [400, 422].includes(upstream.status); adjustment++) {
+        detail = await upstream.text()
+        const compatible = compatiblePayload(upstreamBody, detail)
+        if (!compatible) break
+        const adjustmentKey = signature(compatible)
+        if (sent.has(adjustmentKey)) break
+        sent.add(adjustmentKey)
+        upstreamBody = compatible
+        upstream = await fetchUpstream(compatible)
+        detail = undefined
       }
+      upstreamStatus = upstream.status
+      headersMs = Date.now() - startedAt
       if (providerRedirect(upstream)) {
         void upstream.body?.cancel().catch(() => {});
         throw new ChatFailure("模型服务要求跳转，请在设置中填写模型 API 的实际地址。", "provider_redirect");
@@ -438,90 +489,138 @@ async function handleChat(request, env) {
         throw providerFailure(data, upstream.status, upstream.headers.get("Retry-After"));
       }
       if (!upstream.body) throw new ChatFailure("模型服务没有返回内容。", "upstream_interrupted");
-      if (/^(application\/json|text\/html)\b/i.test(upstream.headers.get("Content-Type") ?? "")) {
-        const data = await upstream.json().catch(() => null);
-        if (data?.error) throw providerFailure(data);
-        throw new ChatFailure("模型接口没有返回流式回复，请检查模型服务地址。", "bad_stream");
+      function sendPart(type, text) {
+        if (typeof text !== 'string' || !text) return
+        lastContentAt = Date.now()
+        if (type === 'text') {
+          receivedText += text.length
+          if (!hasVisibleText && /\S/.test(text)) {
+            hasVisibleText = true
+            firstTextMs = lastContentAt - startedAt
+          }
+        } else receivedReasoning += text.length
+        pending.push(sse({ type, text }))
+      }
+      function acceptEvent(event, completeJson = false) {
+        if (!event || typeof event !== 'object' || Array.isArray(event)) {
+          throw new ChatFailure('模型返回的数据格式异常。', 'bad_stream')
+        }
+        eventCount++
+        usage = parseProviderUsage(event, usage, endpointPath)
+        if (event.type === 'error' || event.error || event.type === 'response.failed') throw providerFailure(event)
+        if (usesGemini) {
+          const candidate = event.candidates?.find(item => item?.index === 0 || item?.index === undefined)
+          for (const part of candidate?.content?.parts ?? []) {
+            sendPart(part?.thought ? 'reasoning' : 'text', part?.text)
+          }
+          if (event.promptFeedback?.blockReason && event.promptFeedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
+            throw new ChatFailure('模型服务因内容限制中止了回答。', 'content_filter')
+          }
+          const reason = candidate?.finishReason
+          if (reason === 'MAX_TOKENS') truncated = true
+          else if (reason && !['STOP', 'FINISH_REASON_UNSPECIFIED'].includes(reason)) {
+            if (/FUNCTION|TOOL/.test(reason)) throw new ChatFailure('模型返回了工具调用，当前对话无法完成这条回答。', 'tool_call')
+            if (/SAFETY|BLOCKLIST|PROHIBITED|RECITATION|SPII|MODEL_ARMOR/.test(reason)) {
+              throw new ChatFailure('模型服务因内容限制中止了回答。', 'content_filter')
+            }
+            throw new ChatFailure('Gemini 提前结束了回答。', 'upstream_interrupted')
+          }
+          if (truncated || reason === 'STOP') finishedAt ??= Date.now()
+          return
+        }
+
+        if (usesResponses && (completeJson || event.type === 'response.completed' && !receivedText)) {
+          for (const item of (completeJson ? event : event.response)?.output ?? []) {
+            for (const part of item?.content ?? []) {
+              if (part?.type === 'output_text' || part?.type === 'refusal') sendPart('text', part.text ?? part.refusal)
+            }
+          }
+        } else if (completeJson && usesAnthropicEndpoint) {
+          for (const part of event.content ?? []) {
+            if (part?.type === 'text') sendPart('text', part.text)
+            if (part?.type === 'thinking') sendPart('reasoning', part.thinking)
+          }
+        } else {
+          const startingBlock = event.type === 'content_block_start' ? event.content_block : undefined
+          sendPart('text', startingBlock?.type === 'text' ? startingBlock.text
+            : event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta' ? event.delta : deltaText(event))
+          sendPart('reasoning', startingBlock?.type === 'thinking' ? startingBlock.thinking
+            : event.type === 'response.reasoning_summary_text.delta' ? event.delta : deltaReasoning(event))
+        }
+
+        if (usesResponses) {
+          const response = completeJson ? event : event.response
+          if (event.type === 'response.completed' || response?.status === 'completed' && completeJson) {
+            finishedAt = Date.now()
+            ended = true
+          }
+          if (event.type === 'response.incomplete' || response?.status === 'incomplete' && completeJson) {
+            const reason = response?.incomplete_details?.reason
+            if (reason !== 'max_output_tokens') throw providerFailure({ response })
+            truncated = true
+            ended = true
+          }
+        } else if (usesAnthropicEndpoint) {
+          if (event.type === 'message_stop' || completeJson && event.stop_reason) {
+            finishedAt = Date.now()
+            ended = true
+          }
+          const reason = completeJson ? event.stop_reason : event.type === 'message_delta' ? event.delta?.stop_reason : undefined
+          truncated ||= reason === 'max_tokens' || reason === 'model_context_window_exceeded'
+          if (reason === 'refusal') throw new ChatFailure('模型拒绝继续回答。', 'content_filter')
+          if (reason === 'tool_use') throw new ChatFailure('模型返回了工具调用，当前对话无法完成这条回答。', 'tool_call')
+          if (reason === 'pause_turn') throw new ChatFailure('模型暂停了回答。', 'upstream_interrupted')
+        } else {
+          const reason = event.choices?.[0]?.finish_reason
+          if (reason === 'content_filter') throw new ChatFailure('模型服务因内容限制中止了回答。', 'content_filter')
+          if (reason === 'tool_calls' || reason === 'function_call') {
+            throw new ChatFailure('模型返回了工具调用，当前对话无法完成这条回答。', 'tool_call')
+          }
+          if (reason === 'stop' || reason === 'length') finishedAt ??= Date.now()
+          truncated ||= reason === 'length'
+        }
       }
 
-      clearTimeout(connectionTimer);
-      reader = upstream.body.getReader();
-      const decoder = new TextDecoder();
-      let lastContentAt = Date.now();
+      let lastContentAt = Date.now()
+      const contentType = upstream.headers.get('Content-Type') ?? ''
+      if (/^text\/html\b/i.test(contentType)) {
+        void upstream.body.cancel().catch(() => {})
+        throw new ChatFailure('模型地址返回了网页，请检查 API 基础地址。', 'bad_stream')
+      }
+      if (/^application\/(?:[^;]+\+)?json\b/i.test(contentType)) {
+        const data = await upstream.json().catch(() => null)
+        acceptEvent(data, true)
+        ended = true
+      }
+      clearTimeout(connectionTimer)
+      if (!ended) reader = upstream.body.getReader()
+      const decoder = new TextDecoder()
       const parser = createParser({
         maxBufferSize: 8 * 1024 * 1024,
         onError(error) {
-          if (error.type === "max-buffer-size-exceeded") throw new ChatFailure("模型返回的单条数据过大。", "bad_stream");
+          if (error.type === 'max-buffer-size-exceeded') throw new ChatFailure('模型返回的单条数据过大。', 'bad_stream')
         },
         onEvent({ data }) {
-          if (ended || !data) return;
-          if (data === "[DONE]") {
-            ended = true;
-            if (!usesAnthropicEndpoint && !usesResponses) finishedAt ??= Date.now();
-            return;
+          if (ended || !data) return
+          if (data === '[DONE]') {
+            ended = true
+            if (!usesAnthropicEndpoint && !usesResponses && !usesGemini) finishedAt ??= Date.now()
+            return
           }
-          let event;
-          try { event = JSON.parse(data); } catch {
+          let event
+          try { event = JSON.parse(data) } catch {
             throw eof
-              ? new ChatFailure("模型连接在返回数据时中断。", "upstream_interrupted")
-              : new ChatFailure("模型返回的数据格式异常。", "bad_stream");
+              ? new ChatFailure('模型连接在返回数据时中断。', 'upstream_interrupted')
+              : new ChatFailure('模型返回的数据格式异常。', 'bad_stream')
           }
-          if (!event || typeof event !== "object" || Array.isArray(event)) {
-            throw new ChatFailure("模型返回的数据格式异常。", "bad_stream");
-          }
-          eventCount++;
-          usage = parseProviderUsage(event, usage, endpointPath);
-          if (event.type === "error" || event.error || event.type === "response.failed") throw providerFailure(event);
-
-          if (usesResponses) {
-            if (event.type === "response.completed") {
-              finishedAt = Date.now();
-              ended = true;
-            }
-            if (event.type === "response.incomplete") {
-              const reason = event.response?.incomplete_details?.reason;
-              if (reason !== "max_output_tokens") throw providerFailure(event);
-              truncated = true;
-              ended = true;
-            }
-          } else if (usesAnthropicEndpoint) {
-            if (event.type === "message_stop") {
-              finishedAt = Date.now();
-              ended = true;
-            }
-            const reason = event.type === "message_delta" ? event.delta?.stop_reason : undefined;
-            truncated ||= reason === "max_tokens" || reason === "model_context_window_exceeded";
-            if (reason === "tool_use") throw new ChatFailure("模型返回了工具调用，当前对话无法完成这条回答。", "tool_call");
-            if (reason === "pause_turn") throw new ChatFailure("模型暂停了回答。", "upstream_interrupted");
-          } else {
-            const reason = event.choices?.[0]?.finish_reason;
-            if (reason === "content_filter") throw new ChatFailure("模型服务因内容限制中止了回答。", "content_filter");
-            if (reason === "tool_calls" || reason === "function_call") {
-              throw new ChatFailure("模型返回了工具调用，当前对话无法完成这条回答。", "tool_call");
-            }
-            if (reason === "stop" || reason === "length") finishedAt ??= Date.now();
-            truncated ||= reason === "length";
-          }
-
-          const text = event.type === "response.output_text.delta" || event.type === "response.refusal.delta" ? event.delta : deltaText(event);
-          const reasoning = event.type === "response.reasoning_summary_text.delta" ? event.delta : deltaReasoning(event);
-          if (typeof text === "string" && text) {
-            lastContentAt = Date.now();
-            receivedText += text.length;
-            pending.push(sse({ type: "text", text }));
-          }
-          if (typeof reasoning === "string" && reasoning) {
-            lastContentAt = Date.now();
-            receivedReasoning += reasoning.length;
-            pending.push(sse({ type: "reasoning", text: reasoning }));
-          }
+          acceptEvent(event)
         },
-      });
+      })
 
       while (!ended) {
         const received = receivedText || receivedReasoning;
         const deadline = finishedAt === null
-          ? lastContentAt + (received ? IDLE_TIMEOUT_MS : firstContentTimeout)
+          ? (received ? lastContentAt + IDLE_TIMEOUT_MS : startedAt + firstContentTimeout)
           : finishedAt + 1500; // A completions provider can send usage after finish_reason.
         const remaining = deadline - Date.now();
         const chunk = remaining > 0 ? await withDeadline(reader.read(), remaining, "timeout") : "timeout";
@@ -543,9 +642,12 @@ async function handleChat(request, env) {
 
       if (truncated) throw new ChatFailure("已达到模型本次输出上限。", "output_limit");
       if (finishedAt === null) throw new ChatFailure("模型连接中断，回答未完整返回。", "upstream_interrupted");
-      if (!receivedText) throw new ChatFailure("模型没有返回正文。", "upstream_interrupted");
+      if (!hasVisibleText) throw new ChatFailure("模型没有返回正文。", "upstream_interrupted");
     } catch (error) {
-      if (request.signal.aborted || (upstreamController.signal.aborted && upstreamController.signal.reason?.name !== "TimeoutError")) return;
+      if (request.signal.aborted || (upstreamController.signal.aborted && upstreamController.signal.reason?.name !== 'TimeoutError')) {
+        canceled = true
+        return
+      }
       failure = error instanceof ChatFailure ? error : upstreamController.signal.reason?.name === "TimeoutError"
         ? new ChatFailure("连接模型服务超时，请稍后重试。", "upstream_timeout", 504)
         : new ChatFailure("模型服务连接中断。", "upstream_interrupted");
@@ -556,14 +658,14 @@ async function handleChat(request, env) {
       void reader?.cancel().catch(() => {});
       upstreamController.abort();
       // Stopping from the client also releases a writer with a pending heartbeat.
-      if (request.signal.aborted) void writer.abort(request.signal.reason).catch(() => {});
+      if (request.signal.aborted) void writer.abort(request.signal.reason).catch(() => {})
+      diag('chat.done', {
+        requestId, protocol, upstreamStatus, headersMs, firstTextMs, eventCount,
+        textChars: receivedText, reasoningChars: receivedReasoning,
+        outcome: canceled ? 'canceled' : failure ? hasVisibleText ? 'incomplete' : 'failed' : 'completed',
+        failure: failure?.code ?? null, ms: Date.now() - startedAt,
+      })
     }
-
-    diag("chat.done", {
-      model, endpoint: endpointPath, keySource, keyId, eventCount,
-      textChars: receivedText, reasoningChars: receivedReasoning,
-      failure: failure?.code ?? null, ms: Date.now() - startedAt
-    });
     try {
       const reported = usageEvent(usage);
       if (reported) pending.push(sse(reported));
@@ -582,51 +684,93 @@ async function handleChat(request, env) {
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-store, no-transform",
-      "X-Accel-Buffering": "no"
+      "X-Accel-Buffering": "no",
+      "X-Lumen-Request-Id": requestId
     }
   });
 }
 __name(handleChat, "handleChat");
 async function handleModels(request, env) {
-  const { key: apiKey } = upstreamApiKey(request, env);
-  if (!apiKey) return json({ error: "请在设置中填写模型服务的 API Key。" }, 503);
-  const { baseUrl, error: baseUrlError } = upstreamBaseUrl(request, env);
-  if (baseUrlError) return json({ error: baseUrlError }, 400);
-  const go = isOpenCodeGo(baseUrl);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 1e4);
+  const { key: apiKey } = upstreamApiKey(request, env)
+  if (!apiKey) return json({ error: '请在设置中填写模型服务的 API Key。', code: 'provider_auth' }, 422)
+  const { baseUrl, error: baseUrlError } = upstreamBaseUrl(request, env)
+  if (baseUrlError) return json({ error: baseUrlError }, 400)
+  const selected = request.headers.get('X-Api-Protocol')
+  const protocol = providerProtocol(baseUrl, selected)
+  const go = isOpenCodeGo(baseUrl)
+  const gemini = !go && protocol === 'gemini'
+  const anthropic = !go && protocol === 'messages'
+  const modelsUrl = providerModelsUrl(baseUrl)
+  const controller = new AbortController()
+  const abort = () => controller.abort(request.signal.reason)
+  request.signal.addEventListener('abort', abort, { once: true })
+  if (request.signal.aborted) abort()
+  const timeout = setTimeout(() => controller.abort(), 10_000)
   try {
-    const response = await fetch(providerModelsUrl(baseUrl), { headers: { Authorization: `Bearer ${apiKey}` }, signal: controller.signal, redirect: "manual" });
-    if (providerRedirect(response)) {
-      return json({ error: "模型列表接口要求跳转，请在设置中填写模型 API 的实际地址。" }, 502);
+    const models = []
+    const seenCursors = new Set()
+    let cursor
+    for (let page = 0; page < 12; page++) {
+      const url = new URL(modelsUrl)
+      if (gemini) url.searchParams.set('pageSize', '100')
+      if (anthropic) url.searchParams.set('limit', '100')
+      if (cursor) url.searchParams.set(gemini ? 'pageToken' : 'after_id', cursor)
+      const response = await fetch(url.toString(), {
+        headers: providerAuthHeaders(baseUrl, protocol, apiKey),
+        signal: controller.signal, redirect: 'manual',
+      })
+      if (providerRedirect(response)) {
+        void response.body?.cancel().catch(() => {})
+        return json({ error: '模型列表接口要求跳转，请填写模型 API 的实际地址。', code: 'provider_redirect' }, 502)
+      }
+      const body = await response.json().catch(() => null)
+      if (!response.ok) {
+        if (go && [401, 403].includes(response.status)) {
+          return json({
+            error: response.status === 401
+              ? 'OpenCode 拒绝了这个 Key。请检查 Go 工作区的个人 API Key（oc_sk_ 开头）。'
+              : '这个 OpenCode Key 无权读取模型列表。请检查 Go 订阅、工作区和 Models › Read 权限。',
+            code: 'provider_auth',
+          }, 502)
+        }
+        const failure = providerFailure(body, response.status, response.headers.get('Retry-After'))
+        const status = failure.status === 401 ? 502 : failure.status
+        return json({ error: failure.message, code: failure.code, retryAfterMs: failure.retryAfterMs }, status)
+      }
+      const list = Array.isArray(body) ? body : gemini ? body?.models : body?.data
+      if (!Array.isArray(list)) return json({ error: '模型列表格式有误。可以在服务设置中填入模型 ID。' }, 502)
+      for (const item of list) {
+        if (gemini) {
+          if (typeof item?.name !== 'string' || !item.supportedGenerationMethods?.includes('generateContent')) continue
+          models.push({
+            id: item.name.replace(/^models\//, ''), name: item.displayName ?? item.name,
+            type: 'chat', recommended_api: 'gemini',
+            limit: {
+              input: item.inputTokenLimit,
+              context: typeof item.inputTokenLimit === 'number' && typeof item.outputTokenLimit === 'number'
+                ? item.inputTokenLimit + item.outputTokenLimit : undefined,
+              output: item.outputTokenLimit,
+            },
+          })
+        } else if (typeof item?.id === 'string' && (!go || !item.type || item.type === 'chat')) {
+          models.push(anthropic ? {
+            ...item, name: item.display_name ?? item.name, type: 'chat', recommended_api: 'messages',
+          } : item)
+        }
+      }
+      cursor = gemini ? body?.nextPageToken : anthropic && body?.has_more ? body.last_id : undefined
+      if (typeof cursor !== 'string' || !cursor || seenCursors.has(cursor)) break
+      seenCursors.add(cursor)
     }
-    if (response.status === 401) {
-      return json({ error: go
-        ? "OpenCode 拒绝了这个 Key。请在 Console 的个人 API Keys 中复制所订阅 Go 工作区的有效密钥（oc_sk_ 开头）。"
-        : "模型服务拒绝了这个 API Key，请检查是否有效。" }, 502);
-    }
-    if (response.status === 403) {
-      return json({ error: go
-        ? "这个 OpenCode Key 无权读取模型列表。请检查工作区和 Models › Read 权限。"
-        : "这个 API Key 无权读取模型列表。" }, 502);
-    }
-    if (!response.ok) return json({ error: `模型列表接口返回 HTTP ${response.status}。` }, 502);
-    const body = await response.json().catch(() => null);
-    const list = Array.isArray(body) ? body : body?.data;
-    if (!Array.isArray(list)) return json({ error: "模型列表格式有误，请确认接口地址填写的是基础地址。" }, 502);
-    if (!go) return json(body);
-    const models = list.filter((entry) => typeof entry?.id === "string" && (!entry.type || entry.type === "chat"));
-    if (!models.length) {
-      return json({ error: "这个 Key 对应的工作区没有可用的 Go 对话模型，请检查 Go 订阅和模型权限。" }, 502);
-    }
-    return json({ data: models });
+    if (!models.length) return json({ error: '服务没有列出可用的对话模型。可以在服务设置中填入模型 ID。' }, 404)
+    return json({ data: models })
   } catch {
-    return json({ error: "连接模型列表失败，请检查接口地址或稍后重试。" }, 502);
+    return json({ error: '连接模型列表失败，请检查接口地址或稍后重试。', code: 'upstream_unavailable' }, 502)
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timeout)
+    request.signal.removeEventListener('abort', abort)
   }
 }
-__name(handleModels, "handleModels");
 var DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 var MAX_CLOUD_BODY_LENGTH = 2e7;
 var MAX_CLOUD_CONVERSATIONS = 80;

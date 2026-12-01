@@ -9,7 +9,7 @@ const PRESET_STEPS = [1024, 4096, 8192, 16384, 32768, 65536, 131072]
  *
  * - `'max'`   → the ceiling the provider declares for this model
  * - `number`  → the chosen value, clamped to that ceiling
- * - `'auto'`  → the ceiling when known; otherwise 20% of the context window
+ * - `'auto'`  → a practical budget bounded by the model's published limits
  *
  * The last branch matters: a 200K-context model used to inherit the app-wide
  * 130K default, so a single reply could ask for more than the window allows
@@ -20,8 +20,11 @@ export function resolveOutputLimit(model: ModelOption | undefined, setting: Outp
   const ceiling = model?.outputTokens
   if (setting === 'max') return ceiling
   if (typeof setting === 'number') return ceiling ? Math.min(setting, ceiling) : setting
-  if (ceiling) return ceiling
-  if (model?.contextTokens) return Math.max(1024, Math.min(65_536, Math.floor(model.contextTokens * 0.2)))
+  const automaticLimit = model?.contextTokens
+    ? Math.max(256, Math.min(16_384, Math.floor(model.contextTokens * 0.2)))
+    : 16_384
+  if (ceiling) return Math.min(ceiling, automaticLimit)
+  if (model?.contextTokens) return automaticLimit
   return undefined
 }
 

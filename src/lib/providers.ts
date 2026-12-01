@@ -1,3 +1,23 @@
+import { modelProtocols, type ModelOption, type ModelProtocol } from './api'
+
+export type ProviderProtocol = 'auto' | ModelProtocol
+
+export const providerChoices: Record<ProviderProtocol, { label: string; base: string }> = {
+  auto: { label: '自动识别', base: '' },
+  'chat-completions': { label: 'OpenAI 兼容 Chat Completions', base: 'https://api.openai.com/v1' },
+  responses: { label: 'OpenAI Responses', base: 'https://api.openai.com/v1' },
+  messages: { label: 'Anthropic Messages', base: 'https://api.anthropic.com/v1' },
+  gemini: { label: 'Gemini 原生', base: 'https://generativelanguage.googleapis.com/v1beta' },
+}
+
+export function providerEndpoint(base: string, protocol: ProviderProtocol = 'auto'): string {
+  return base.trim() || providerChoices[protocol].base
+}
+
+export function manualModelOption(id: string, protocol: ProviderProtocol): ModelOption {
+  return { id, name: id, family: '手动配置', reasoningOptions: [], protocol: protocol === 'auto' ? undefined : protocol }
+}
+
 /**
  * Provider profiles.
  *
@@ -18,6 +38,8 @@ export interface ProviderProfile {
   /** Empty string means the built-in OpenCode Go endpoint. */
   baseUrl: string
   apiKey: string
+  protocol?: ProviderProtocol
+  modelId?: string
   kind: 'opencode-go' | 'custom'
   updatedAt: number
   enabled: boolean
@@ -65,7 +87,12 @@ export function isProviderProfile(value: unknown): value is ProviderProfile {
 export function loadProviders(): ProviderProfile[] {
   const stored = readJson<unknown>(PROVIDER_KEYS.profiles, [])
   if (!Array.isArray(stored)) return []
-  return stored.filter(isProviderProfile).map(item => ({ ...item, enabled: item.enabled !== false }))
+  return stored.filter(isProviderProfile).map(item => ({
+    ...item,
+    enabled: item.enabled !== false,
+    protocol: modelProtocols.find(protocol => protocol === item.protocol) ?? 'auto',
+    modelId: typeof item.modelId === 'string' ? item.modelId.trim() : undefined,
+  }))
 }
 
 export function saveProviders(profiles: ProviderProfile[]): void {
@@ -115,10 +142,12 @@ export function migrateLegacyProvider(
   return { profiles: [profile], activeId: profile.id }
 }
 
-export function providerHeadersFor(profile: ProviderProfile | null): Record<string, string> {
+export function providerHeadersFor(profile: Pick<ProviderProfile, 'baseUrl' | 'apiKey' | 'protocol'> | null): Record<string, string> {
   const headers: Record<string, string> = {}
   if (profile?.apiKey.trim()) headers['X-Api-Key'] = profile.apiKey.trim()
-  if (profile?.baseUrl.trim()) headers['X-Api-Base'] = profile.baseUrl.trim()
+  const baseUrl = profile ? providerEndpoint(profile.baseUrl, profile.protocol) : ''
+  if (baseUrl) headers['X-Api-Base'] = baseUrl
+  if (profile?.protocol && profile.protocol !== 'auto') headers['X-Api-Protocol'] = profile.protocol
   return headers
 }
 

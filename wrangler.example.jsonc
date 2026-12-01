@@ -7,6 +7,14 @@
   "workers_dev": true,
   "preview_urls": true,
   "keep_vars": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false,
+      "head_sampling_rate": 1
+    }
+  },
   "assets": {
     "directory": "./built/public",
     "binding": "ASSETS"

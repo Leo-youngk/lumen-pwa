@@ -1,6 +1,6 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import type { Message } from '@/lib/store'
-import { readStreamText, subscribeStream } from '@/state/streamStore'
+import { readStreamReasoning, readStreamText, subscribeStream } from '@/state/streamStore'
 import { cn } from '@/lib/cn'
 import { Icon } from './Icon'
 import { TypingIndicator } from './TypingIndicator'
@@ -37,14 +37,14 @@ function useStreamingText(id: string, streaming: boolean): string | null {
   return useSyncExternalStore(subscribe, snapshot, snapshot)
 }
 
-/** Reasoning streams alongside the answer, under its own store key. */
+/** Subscribe to reasoning separately so body-only updates do not rerender it. */
 export function useReasoningText(id: string, streaming: boolean): string | null {
   const subscribe = useCallback(
-    (listener: () => void) => (streaming ? subscribeStream(`${id}:reasoning`, listener) : () => {}),
+    (listener: () => void) => (streaming ? subscribeStream(id, listener) : () => {}),
     [id, streaming],
   )
   const snapshot = useCallback(
-    () => (streaming ? readStreamText(`${id}:reasoning`) : null),
+    () => (streaming ? readStreamReasoning(id) : null),
     [id, streaming],
   )
   return useSyncExternalStore(subscribe, snapshot, snapshot)

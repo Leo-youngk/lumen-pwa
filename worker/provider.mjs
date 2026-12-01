@@ -6,15 +6,53 @@ export function isOpenCodeGo(baseUrl) {
   return parsed.origin === goOrigin && /^\/(?:zen\/go\/v1|inference\/go)(?:\/|$)/.test(parsed.pathname)
 }
 
-export function providerRoute(baseUrl, model, protocol) {
+const protocolRoutes = new Map([
+  ['chat-completions', '/chat/completions'],
+  ['responses', '/responses'],
+  ['messages', '/messages'],
+  ['gemini', ':streamGenerateContent'],
+])
+
+export function providerProtocol(baseUrl, selected) {
+  if (protocolRoutes.has(selected)) return selected
+  const { hostname, pathname } = new URL(baseUrl)
+  const path = pathname.replace(/\/+$/, '')
+  if (/\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/.test(path)) return 'gemini'
+  if (path.endsWith('/chat/completions')) return 'chat-completions'
+  if (path.endsWith('/responses')) return 'responses'
+  if (path.endsWith('/messages')) return 'messages'
+  if (hostname === 'generativelanguage.googleapis.com' && !/(?:^|\/)openai(?:\/|$)/.test(pathname)) return 'gemini'
+  if (hostname === 'api.anthropic.com') return 'messages'
+  if (hostname === 'api.openai.com') return 'responses'
+}
+
+export function providerBaseUrl(baseUrl) {
+  const { origin, hostname, pathname } = new URL(baseUrl)
+  let path = pathname.replace(/\/+$/, '')
+    .replace(/\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/, '')
+    .replace(/\/(?:chat\/completions|responses|messages|models)$/, '')
+  if (!path) {
+    if (hostname === 'generativelanguage.googleapis.com') path = '/v1beta'
+    if (hostname === 'api.openai.com' || hostname === 'api.anthropic.com') path = '/v1'
+  }
+  return origin + path
+}
+
+export function providerRoute(baseUrl, model, protocol, serviceProtocol) {
+  const selected = providerProtocolsForRequest(baseUrl, protocol, serviceProtocol)
+  if (selected) return protocolRoutes.get(selected)
   if (!isOpenCodeGo(baseUrl)) return '/chat/completions'
-  if (protocol === 'chat-completions') return '/chat/completions'
-  if (protocol === 'responses') return '/responses'
-  if (protocol === 'messages') return '/messages'
   const id = model.toLowerCase()
   if (/^(gpt-|grok-)/.test(id)) return '/responses'
   if (/^(claude-|minimax-|qwen)/.test(id)) return '/messages'
+  if (id.startsWith('gemini-')) return ':streamGenerateContent'
   return '/chat/completions'
+}
+
+function providerProtocolsForRequest(baseUrl, modelProtocol, serviceProtocol) {
+  if (protocolRoutes.has(serviceProtocol)) return serviceProtocol
+  if (protocolRoutes.has(modelProtocol)) return modelProtocol
+  return providerProtocol(baseUrl)
 }
 
 export function providerReasoningParams(endpoint, effort, maxTokens) {
@@ -25,7 +63,7 @@ export function providerReasoningParams(endpoint, effort, maxTokens) {
   if (endpoint === '/messages') {
     if (effort === 'none') return { thinking: { type: 'disabled' } }
     if (effort === 'on') {
-      return { thinking: { type: 'enabled', budget_tokens: Math.min(1024, maxTokens - 1) } }
+      return maxTokens > 1024 ? { thinking: { type: 'enabled', budget_tokens: 1024 } } : {}
     }
     return { output_config: { effort } }
   }
@@ -33,14 +71,46 @@ export function providerReasoningParams(endpoint, effort, maxTokens) {
   return { reasoning_effort: effort }
 }
 
-export function providerModelsUrl(baseUrl) {
-  return isOpenCodeGo(baseUrl) ? `${goBaseUrl}/v1/models` : `${baseUrl}/models`
+export function geminiThinkingConfig(model, effort) {
+  if (/^gemini-(?:3|4)(?:[.-]|$)/i.test(model) && ['minimal', 'low', 'medium', 'high'].includes(effort)) {
+    return { thinkingLevel: effort.toUpperCase(), includeThoughts: true }
+  }
+  if (/^gemini-2\.5-flash/i.test(model) && effort === 'none') return { thinkingBudget: 0 }
 }
 
-export function providerChatUrl(baseUrl, endpoint) {
-  if (!isOpenCodeGo(baseUrl)) return `${baseUrl}${endpoint}`
+export function providerModelsUrl(baseUrl) {
+  return isOpenCodeGo(baseUrl) ? `${goBaseUrl}/v1/models` : `${providerBaseUrl(baseUrl)}/models`
+}
+
+export function providerChatUrl(baseUrl, endpoint, model) {
+  const go = isOpenCodeGo(baseUrl)
+  if (endpoint === ':streamGenerateContent') {
+    const base = go ? `${goBaseUrl}/google/v1beta` : providerBaseUrl(baseUrl)
+    const id = encodeURIComponent(model.replace(/^models\//, ''))
+    return `${base}/models/${id}:streamGenerateContent?alt=sse`
+  }
+  if (!go) return `${providerBaseUrl(baseUrl)}${endpoint}`
   const api = endpoint === '/messages' ? 'anthropic' : 'openai'
   return `${goBaseUrl}/${api}/v1${endpoint}`
+}
+
+export function providerAuthHeaders(baseUrl, protocol, apiKey) {
+  if (isOpenCodeGo(baseUrl)) return { Authorization: `Bearer ${apiKey}` }
+  const { hostname } = new URL(baseUrl)
+  if (protocol === 'gemini') return {
+    'x-goog-api-key': apiKey,
+    ...(hostname === 'generativelanguage.googleapis.com' ? {} : { Authorization: `Bearer ${apiKey}` }),
+  }
+  if (protocol === 'messages') return {
+    'x-api-key': apiKey,
+    'anthropic-version': '2023-06-01',
+    ...(hostname === 'api.anthropic.com' ? {} : { Authorization: `Bearer ${apiKey}` }),
+  }
+  return { Authorization: `Bearer ${apiKey}` }
+}
+
+export function isDirectOpenAi(baseUrl) {
+  return new URL(baseUrl).hostname === 'api.openai.com'
 }
 
 export function providerSessionHeaders(baseUrl, sessionId) {
@@ -51,6 +121,24 @@ export function providerSessionHeaders(baseUrl, sessionId) {
 }
 
 export function parseProviderUsage(event, seen, endpoint) {
+  if (endpoint === ':streamGenerateContent') {
+    const usage = event.usageMetadata
+    if (!usage || typeof usage !== 'object') return seen
+    const input = numeric(usage.promptTokenCount)
+    const reasoning = numeric(usage.thoughtsTokenCount)
+    const answer = numeric(usage.candidatesTokenCount)
+    const total = numeric(usage.totalTokenCount)
+    if (input === undefined && answer === undefined && reasoning === undefined && total === undefined) return seen
+    return {
+      input: input ?? seen?.input,
+      output: answer === undefined && reasoning === undefined ? seen?.output : (answer ?? 0) + (reasoning ?? 0),
+      total: total ?? seen?.total,
+      cacheReadInput: numeric(usage.cachedContentTokenCount) ?? seen?.cacheReadInput,
+      reasoningOutput: reasoning ?? seen?.reasoningOutput,
+      source: 'gemini.usage',
+      reported: true,
+    }
+  }
   const usage = event.response?.usage ?? event.message?.usage ?? event.usage
   if (!usage || typeof usage !== 'object') return seen
   const anthropic = endpoint === '/messages'

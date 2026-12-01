@@ -13,6 +13,20 @@
 - **对话分支**：从任意消息分叉，分支有独立历史，父会话不被覆盖
 - 对话与设置存在本地，可选与 Worker 的 KV 同步
 
+## 接入模型服务
+
+在「设置 → 模型服务」中添加服务。自动识别会保留现有的 OpenCode Go 配置；自定义网关可显式选择 API 协议，并填入网关的 HTTPS 基础地址。选择原生协议并将地址留空时使用相应的官方接口。
+
+| 协议 | 默认地址 |
+| --- | --- |
+| 自动识别 / OpenCode Go | Worker 配置的 OpenCode Go |
+| OpenAI Chat Completions | `https://api.openai.com/v1` |
+| OpenAI Responses | `https://api.openai.com/v1` |
+| Anthropic Messages | `https://api.anthropic.com/v1` |
+| Gemini 原生 GenerateContent | `https://generativelanguage.googleapis.com/v1beta` |
+
+没有模型发现接口时，可以填入单个模型 ID。测试回复会发送短消息，可能计入供应商用量。应用的用量页按完成、失败、取消和未完成记录实际结果；展开失败记录可查看错误代码和请求编号。部署示例启用不含正文和密钥的应用日志，便于按请求编号对照上游状态和首字延迟。
+
 ## 目录
 
 ```

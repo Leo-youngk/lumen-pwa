@@ -7,6 +7,7 @@ export interface ModelOption {
   family: string
   capacity?: string
   contextTokens?: number
+  inputTokens?: number
   outputTokens?: number
   reasoningOptions: ReasoningOption[]
   protocol?: ModelProtocol
@@ -16,7 +17,8 @@ export interface ModelOption {
    Keep the known set typed for the labels, but allow any string through so a
    level we have not seen is still selectable instead of being filtered out. */
 export type ReasoningOption = 'none' | 'on' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | (string & {})
-type ModelProtocol = 'chat-completions' | 'responses' | 'messages'
+export type ModelProtocol = 'chat-completions' | 'responses' | 'messages' | 'gemini'
+export const modelProtocols = ['chat-completions', 'responses', 'messages', 'gemini'] as const
 
 export const REASONING_LABELS: Record<string, string> = {
   none: '关闭',
@@ -38,10 +40,10 @@ interface RawModel {
   context_window?: number
   max_context_tokens?: number
   top_provider?: { context_length?: number }
-  limit?: { context?: number; output?: number }
+  limit?: { context?: number; input?: number; output?: number }
   max_output_tokens?: number
   capabilities?: { reasoning?: { supported?: boolean; effort?: unknown; toggle?: boolean } }
-  api?: Partial<Record<ModelProtocol, unknown>>
+  api?: Partial<Record<ModelProtocol | 'generate-content', unknown>>
   recommended_api?: string
   /** `chat` | `embedding` | … — only chat models belong in the picker. */
   type?: string
@@ -61,6 +63,7 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code?: string,
     readonly retryAfterMs?: number,
+    readonly requestId?: string,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -163,8 +166,8 @@ export class LumenClient {
   async models(signal?: AbortSignal): Promise<ModelOption[]> {
     const response = await this.request('/api/models', { signal })
     if (!response.ok) {
-      const data = (await response.json().catch(() => ({}))) as { error?: string }
-      throw new ApiError(data.error ?? '模型列表获取失败。', response.status)
+      const data = (await response.json().catch(() => ({}))) as { error?: string; code?: string; retryAfterMs?: number }
+      throw new ApiError(data.error ?? '模型列表获取失败。', response.status, data.code, data.retryAfterMs)
     }
     const data = (await response.json()) as { data?: RawModel[] } | RawModel[]
     const list = Array.isArray(data) ? data : data?.data
@@ -181,15 +184,16 @@ export class LumenClient {
         const contextTokens = readContextTokens(item)
         const outputTokens = [item.limit?.output, item.max_output_tokens]
           .find((limit): limit is number => Number.isSafeInteger(limit) && (limit ?? 0) > 0)
-        const protocols = ['chat-completions', 'responses', 'messages'] as const
-        const protocol = protocols.find(value => value === item.recommended_api)
-          ?? protocols.find(value => item.api?.[value])
+        const protocol = modelProtocols.find(value => value === item.recommended_api)
+          ?? (item.recommended_api === 'generate-content' || item.api?.['generate-content'] ? 'gemini' : undefined)
+          ?? modelProtocols.find(value => item.api?.[value])
         return {
           id: item.id,
           name: item.name || item.id,
           family: item.family || '服务端',
           capacity: contextTokens ? formatCapacity(contextTokens) : undefined,
           contextTokens,
+          inputTokens: item.limit?.input,
           outputTokens,
           protocol,
           reasoningOptions: reasoningOptions(item, protocol),
@@ -222,6 +226,7 @@ export class LumenClient {
     }
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
     let failure: ApiError | undefined
+    let requestId: string | undefined
     try {
       watchConnection()
       const response = await this.request('/api/chat', {
@@ -232,6 +237,7 @@ export class LumenClient {
       })
       watchConnection()
 
+      requestId = response.headers.get('X-Lumen-Request-Id') ?? undefined
       if (!response.ok || !response.body) {
         const detail = await response.json().catch(() => null)
         const message = typeof detail?.error === 'string' ? detail.error
@@ -239,7 +245,7 @@ export class LumenClient {
         const code = typeof detail?.code === 'string' ? detail.code
           : response.status === 429 ? 'rate_limit'
             : response.status >= 500 ? 'upstream_unavailable' : undefined
-        throw new ApiError(message, response.status, code)
+        throw new ApiError(message, response.status, code, detail?.retryAfterMs, requestId)
       }
       if (/^(text\/html|application\/json)\b/i.test(response.headers.get('Content-Type') ?? '')) {
         throw new ApiError('Lumen 没有收到流式回复，请重新连接。', response.status, 'transport_interrupted')
@@ -261,7 +267,7 @@ export class LumenClient {
             event = JSON.parse(data) as ChatEvent
           } catch {
             throw eof
-              ? new ApiError('回复连接中断，回答未完整返回。', 0, 'transport_interrupted')
+              ? new ApiError('回复连接中断，回答未完整返回。', 0, 'transport_interrupted', undefined, requestId)
               : new ApiError('回复数据格式异常，回答未完整接收。请重试。', 200)
           }
           if (!event || typeof event !== 'object' || Array.isArray(event)) throw new ApiError('回复数据格式异常。', 200)
@@ -270,7 +276,7 @@ export class LumenClient {
           }
           if (event.type === 'done') completed = true
           if (event.type === 'error') {
-            failure = new ApiError(event.error || '模型服务返回了错误。', event.status ?? 200, event.code, event.retryAfterMs)
+            failure = new ApiError(event.error || '模型服务返回了错误。', event.status ?? 200, event.code, event.retryAfterMs, requestId)
           }
           onEvent(event)
         },
@@ -284,13 +290,13 @@ export class LumenClient {
         if (done) break
       }
       if (failure) throw failure
-      if (!completed) throw new ApiError('回复连接中断，回答未完整返回。', 0, 'transport_interrupted')
+      if (!completed) throw new ApiError('回复连接中断，回答未完整返回。', 0, 'transport_interrupted', undefined, requestId)
     } catch (error) {
       signal?.throwIfAborted()
       if (failure) throw failure
       if (error instanceof ApiError) throw error
       if (connection.signal.aborted || error instanceof TypeError) {
-        throw new ApiError('设备与 Lumen 的连接中断，请检查网络。', 0, 'transport_interrupted')
+        throw new ApiError('设备与 Lumen 的连接中断，请检查网络。', 0, 'transport_interrupted', undefined, requestId)
       }
       throw error
     } finally {
