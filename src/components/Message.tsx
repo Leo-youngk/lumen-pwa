@@ -2,10 +2,12 @@ import { Suspense, lazy, memo, useCallback, useEffect, useState, useSyncExternal
 import type { Message, ThemeName } from '@/lib/store'
 import { readStreamReasoning, readStreamText, subscribeStream } from '@/state/streamStore'
 import { cn } from '@/lib/cn'
+import { pendingCue } from '@/lib/memoryCue'
 import { Icon } from './Icon'
 import { TypingIndicator } from './TypingIndicator'
 
 /** Outline only appears under a long, finished answer. */
+const MemoryCueInvite = lazy(() => import('./MemoryCueInvite').then(m=>({default:m.MemoryCueInvite})))
 const AnswerOutline = lazy(() =>
   import('./AnswerOutline').then(module => ({ default: module.AnswerOutline })),
 )
@@ -255,6 +257,7 @@ export const AssistantBubble = memo(function AssistantBubble({
         </div>
       ) : null}
 
+      {!streaming && pendingCue(message.id) && <Suspense fallback={null}><MemoryCueInvite messageId={message.id}/></Suspense>}
       {compact ? null : <div className="h-2" />}
     </div>
   )

@@ -13,9 +13,11 @@ import { useTheme, useViewport } from '@/lib/viewport'
 import { useServiceWorker } from '@/lib/useServiceWorker'
 import { UpdateBanner } from '@/components/UpdateBanner'
 import { cn } from '@/lib/cn'
+import type { MemorySeed } from '@/components/MemorySettings'
 import { clearChatDraft } from '@/hooks/useChatDraft'
 
 /** Secondary screens stay out of the shell bundle: none of them is on the first paint. */
+const MemoryEditor = lazy(() => import('@/components/MemorySettings').then(m => ({ default:m.MemoryEditor })))
 const HistoryScreen = lazy(() => import('@/screens/HistoryScreen').then(m => ({ default: m.HistoryScreen })))
 const SettingsScreen = lazy(() => import('@/screens/SettingsScreen').then(m => ({ default: m.SettingsScreen })))
 const UsageScreen = lazy(() => import('@/screens/UsageScreen').then(m => ({ default: m.UsageScreen })))
@@ -40,6 +42,7 @@ export function App() {
   const settingsReturn = useRef<Route>('home')
   const [homeKey, setHomeKey] = useState(0)
   const navigationRevision = useRef(0)
+  const [memorySeed,setMemorySeed] = useState<MemorySeed|null>(null)
   const [drawer, setDrawer] = useState(false)
   const [models, setModels] = useState(false)
   const [scope, setScope] = useState(false)
@@ -250,6 +253,7 @@ export function App() {
         <ModelSheet open={models} onClose={() => setModels(false)} />
         <ScopeSheet open={scope} onClose={() => setScope(false)} />
       </Suspense>
+      {memorySeed && <Suspense fallback={null}><MemoryEditor open seed={memorySeed} onClose={()=>setMemorySeed(null)} /></Suspense>}
       <ContextSheet open={contextOpen} onClose={() => setContextOpen(false)} />
       <BranchMap open={branches} onClose={() => setBranches(false)} focusId={activeId ?? null} />
       <Sheet open={Boolean(pendingDelete)} title="删除对话" onClose={() => setPendingDelete(null)}>
@@ -326,6 +330,18 @@ export function App() {
                 onClick={() => {
                   setBranches(true)
                   setOptions(false)
+                }}
+              />
+            ) : null}
+            {active?.messages.some(m=>m.role==='user') ? (
+              <Row
+                icon="idea"
+                label="留下学习线索"
+                onClick={() => {
+                  const m = active.messages.filter(item=>item.role==='user').at(-1)
+                  if (!m) return
+                  setOptions(false)
+                  setMemorySeed({ text:m.content, source:{ conversationId:active.id, messageId:m.id, at:m.createdAt } })
                 }}
               />
             ) : null}

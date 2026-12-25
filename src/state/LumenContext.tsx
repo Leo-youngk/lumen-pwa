@@ -10,6 +10,8 @@ import {
 } from 'react'
 import { ApiError, LumenClient, type ModelOption } from '@/lib/api'
 import { clearChatDraft } from '@/hooks/useChatDraft'
+import { parseMemoryCue, publishCue } from '@/lib/memoryCue'
+import { contextForTurn, suggestionsEnabled } from '@/lib/personalMemory'
 import { resolveOutputLimit } from '@/lib/modelLimits'
 import { lastPending, mayUseRuntime, terminalFailure } from '@/lib/pendingRun'
 import { estimateTokens, plannedOverhead } from '@/lib/contextPlan'
@@ -663,6 +665,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       /* Turn-level accounting. Every field is either measured here or reported
          by the provider; nothing is back-filled with a zero. */
       const turnId = newId()
+      const cueNonce = !resume && !replaceId && !conversation.book && currentSettings.generativeUiMode !== 'text-only' && suggestionsEnabled() ? crypto.randomUUID() : undefined
       const turnStartedAt = Date.now()
       let firstEventMs: number | undefined
       let firstTextMs: number | undefined
@@ -826,6 +829,10 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         const modelLimit = selectedModel?.outputTokens ?? Infinity
         let maxOutput = requestedOutput === undefined ? undefined : Math.min(requestedOutput, modelLimit)
         const uiMode = currentSettings.generativeUiMode ?? 'auto'
+        // Only a final answer may use opted-in memory. Reading/compaction/retries
+        // never learn privately or persist the augmented input in the transcript.
+        const personalContext = !resume && !conversation.book
+          ? contextForTurn(user.content, providerScope, selectedId) : undefined
         const writeAnswer = async (system?: string, splitInsteadOfRetry?: (failure: unknown) => boolean) => {
           setReadingProgress({ stage: 'answer', done: 0, total: 0 })
           await retryModel(
@@ -835,6 +842,8 @@ export function LumenProvider({ children }: { children: ReactNode }) {
                 messages,
                 reply_profile: 'knowledge-v1',
                 system,
+                ...(personalContext ? { personal_context: personalContext } : {}),
+                ...(cueNonce ? { memory_cue:cueNonce } : {}),
                 ...(uiMode !== 'text-only' ? { generative_ui_mode: uiMode } : {}),
                 max_tokens: maxOutput,
               }, controller.signal, true)
@@ -937,6 +946,11 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         }
         // Commit the streamed text once, in a single update.
         const final = endStream(answerId)
+        if (final && cueNonce) {
+          const extracted = parseMemoryCue(final.text, cueNonce, user.content)
+          if (extracted.seed && suggestionsEnabled()) publishCue(answerId, { ...extracted.seed, source:{conversationId, messageId:user.id, at:user.createdAt} })
+          final.text = extracted.text
+        }
         setConversations(current => current.map(item => item.id !== conversationId ? item : {
           ...item,
           messages: item.messages.map(message => message.id === answerId

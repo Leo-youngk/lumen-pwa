@@ -117,6 +117,7 @@ function MarkdownCode({ className, children }: React.ComponentProps<'code'>) {
     return <MathBlock tex={text} display={classes.includes('math-display')} />
   }
   const language = /language-([\w+-]+)/.exec(className ?? '')?.[1]
+  if (language === 'lumen-note' && incomplete) return null
   if (language === 'iui') {
     return <IuiFenceBlock body={text} incomplete={incomplete} />
   }

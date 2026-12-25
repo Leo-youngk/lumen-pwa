@@ -1,3 +1,4 @@
+import { acpMemoryBase, applyPersonalContext, memoryCueInstruction, memoryDestination } from './personal-context.mjs';
 import { handleEpub } from './epub.mjs';
 import { createParser } from 'eventsource-parser';
 import { goBaseUrl, isOpenCodeGo, providerRoute, providerProtocol, providerReasoningParams, providerChatUrl, providerModelsUrl, providerAuthHeaders, isDirectOpenAi, isDirectGemini, geminiThinkingConfig, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
@@ -311,7 +312,8 @@ async function handleChat(request, env) {
   const uiMode = payload.generative_ui_mode === "auto" || payload.generative_ui_mode === "visual-first" || payload.generative_ui_mode === "text-only"
     ? payload.generative_ui_mode
     : "text-only";
-  const system = mergeSystemPrompt(rawSystem, uiMode);
+  const cue = memoryCueInstruction(payload.memory_cue)
+  const system = [mergeSystemPrompt(rawSystem, uiMode), cue].filter(Boolean).join('\n\n');
   if (system.length > MAX_SYSTEM_LENGTH) return json({ error: "原文请求过大，无法完整发送。" }, 413);
   const { baseUrl, source: baseUrlSource, error: baseUrlError } = upstreamBaseUrl(request, env);
   if (baseUrlError) {
@@ -320,6 +322,7 @@ async function handleChat(request, env) {
   }
   const model = typeof payload.model === "string" ? payload.model.trim() : "";
   if (!model) return json({ error: "请先选择模型。", code: "model_required" }, 400);
+  if (!await applyPersonalContext(messages, payload.personal_context, model, baseUrl)) return json({ error: '接收方或记忆内容已变更。为保护隐私，未向模型发送；请在设置中重新确认或停用记忆。', code: 'memory_destination_changed' }, 409);
   if (model.length > 256) return json({ error: '模型 ID 太长。' }, 400)
   const serviceProtocol = request.headers.get('X-Api-Protocol')
   const endpointPath = providerRoute(baseUrl, model, payload.provider_protocol, serviceProtocol)
@@ -852,6 +855,16 @@ var index_default = {
     if (url.pathname.startsWith("/api/")) {
       if (request.method === "OPTIONS") return new Response(null, { status: 204 });
       if (!await isAuthenticated(request, env)) return json({ error: "\u9700\u8981\u5148\u767B\u5F55\u3002" }, 401);
+      if (url.pathname === '/api/memory-target' && request.method === 'GET') {
+        if(env.LUMEN_BACKEND === 'antigravity' && !['X-Api-Key','X-Api-Base','X-Api-Protocol'].some(k=>request.headers.get(k)?.trim())) {
+          const acp = acpMemoryBase(env);
+          const identity = acp && await memoryDestination(acp);
+          return identity ? json(identity) : json({ error: 'Antigravity 接收方未确认' },409);
+        }
+        const dest = upstreamBaseUrl(request, env);
+        const identity = !dest.error && await memoryDestination(dest.baseUrl);
+        return identity ? json(identity) : json({error:'当前接收方不可确认'}, 409);
+      }
       if (url.pathname === "/api/health" && request.method === "GET") return json({ ok: true, provider: "opencode-go", model: env.OPENCODE_GO_MODEL || "deepseek-v4-pro" });
       if (url.pathname === "/api/epub" && request.method === "POST") return handleEpub(request);
       if (url.pathname === "/api/chat" && request.method === "POST") return handleChat(request, env);
