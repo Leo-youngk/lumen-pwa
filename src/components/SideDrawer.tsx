@@ -28,6 +28,7 @@ export interface SideDrawerProps {
   activeId: string | null
   onOpen: (id: string) => void
   onNew: () => void
+  onSearch: () => void
   onSettings: () => void
   onDelete: (id: string) => void
 }
@@ -39,6 +40,7 @@ export function SideDrawer({
   activeId,
   onOpen,
   onNew,
+  onSearch,
   onSettings,
   onDelete,
 }: SideDrawerProps) {
@@ -144,6 +146,11 @@ export function SideDrawer({
             <span className="truncate">新对话</span>
           </button>
         </div>
+
+        <button type="button" onClick={() => { onClose(); onSearch() }}
+          className="mx-3 mb-2 flex min-h-11 items-center gap-2 rounded-[10px] bg-field px-3 text-left text-[15px] text-secondary">
+          <Icon name="search" size={17} /><span>搜索全部对话</span>
+        </button>
 
         <nav className="scroll-pane min-h-0 flex-1 px-2 pb-2">
           {groups.length === 0 ? (

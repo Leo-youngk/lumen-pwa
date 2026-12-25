@@ -69,6 +69,8 @@ export async function buildIndex(
 ): Promise<SearchIndex> {
   const entries: IndexEntry[] = []
   const total = conversations.length
+  let processed = 0
+  let yielded = performance.now()
   for (let index = 0; index < total; index++) {
     if (shouldStop()) break
     const conversation = conversations[index]!
@@ -77,19 +79,25 @@ export async function buildIndex(
       entries.push(makeEntry(conversation, 'book', conversation.book.title, null))
     }
     for (const message of conversation.messages) {
-      // Long single answers would dominate the index; the first 4,000 characters
-      // are what a person actually searches for.
+      // A single conversation can contain thousands of entries. Yield on a
+      // time budget even when there are very few conversations.
+      if (performance.now() - yielded > 8) {
+        await new Promise(resolve => setTimeout(resolve, 0))
+        if (shouldStop()) return { entries: [], builtAt: Date.now(), size: 0 }
+        yielded = performance.now()
+      }
       if (message.content) {
-        entries.push(makeEntry(conversation, 'message', message.content.slice(0, 4000), message.id))
+        entries.push(makeEntry(conversation, 'message', message.content, message.id))
       }
     }
+    processed = index + 1
     if (index % 50 === 49) {
       onProgress?.(index + 1, total)
       // Yield to the event loop so typing stays responsive.
       await new Promise(resolve => setTimeout(resolve, 0))
     }
   }
-  onProgress?.(Math.min(entries.length ? total : 0, total), total)
+  onProgress?.(processed, total)
   return { entries, builtAt: Date.now(), size: entries.length }
 }
 
@@ -99,7 +107,7 @@ export function updateIndex(index: SearchIndex, conversation: ConversationLike):
   entries.push(makeEntry(conversation, 'title', conversation.title, null))
   if (conversation.book?.title) entries.push(makeEntry(conversation, 'book', conversation.book.title, null))
   for (const message of conversation.messages) {
-    if (message.content) entries.push(makeEntry(conversation, 'message', message.content.slice(0, 4000), message.id))
+    if (message.content) entries.push(makeEntry(conversation, 'message', message.content, message.id))
   }
   return { ...index, entries, builtAt: Date.now(), size: entries.length }
 }

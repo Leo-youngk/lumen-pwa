@@ -57,6 +57,14 @@ test('an edit replaces only that conversation’s entries', async () => {
   assert.equal(search.search(index, '对话 1').length, 0)
 })
 
+test('local search includes evidence near the end of long answers and drops removed records on rebuild', async () => {
+  const c = conversation(1)
+  c.messages[1].content = '足够长的前文'.repeat(1600) + '仅见末尾的历史证据'
+  const index = await search.buildIndex([c])
+  assert.equal(search.search(index, '仅见末尾')[0]?.messageId, c.messages[1].id)
+  assert.equal(search.search(await search.buildIndex([]), '仅见末尾').length, 0)
+})
+
 test('an empty query returns nothing instead of the whole library', async () => {
   const index = await search.buildIndex([conversation(0)])
   assert.deepEqual(search.search(index, '   '), [])

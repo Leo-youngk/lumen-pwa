@@ -72,7 +72,7 @@ function AnswerSkeleton({ lines = 3 }: { lines?: number }) {
 
 export const UserBubble = memo(function UserBubble({ message }: { message: Message }) {
   return (
-    <div className="flex justify-end px-4 py-2">
+    <div data-message-id={message.id} className="flex justify-end px-4 py-2">
       <div
         className={cn(
           'max-w-[88%] rounded-[18px] bg-bubble px-4 py-2.5',

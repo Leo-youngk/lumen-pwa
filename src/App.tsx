@@ -47,7 +47,7 @@ export function App() {
   const [branches, setBranches] = useState(false)
   const [contextOpen, setContextOpen] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string; dependents: number } | null>(null)
-  const [jumpTarget, setJumpTarget] = useState<{ conversationId: string; messageId: string } | null>(null)
+  const [jumpTarget, setJumpTarget] = useState<{ conversationId: string; messageId: string; request: number } | null>(null)
   const [importStatus, setImportStatus] = useState('')
   const uploading = Boolean(importStatus)
   const uploadInFlight = useRef(false)
@@ -81,7 +81,7 @@ export function App() {
   const openChat = useCallback((id: string, messageId?: string | null) => {
     openConversation(id)
     // A search hit opens the conversation scrolled to the real message.
-    setJumpTarget(messageId ? { conversationId: id, messageId } : null)
+    setJumpTarget(messageId ? { conversationId: id, messageId, request: navigationRevision.current + 1 } : null)
     navigate('chat')
   }, [navigate, openConversation])
 
@@ -210,6 +210,7 @@ export function App() {
               onUpload={file => void upload(file, activeId)}
               importStatus={importStatus}
               onSent={() => navigate('chat')}
+              jumpRequest={jumpTarget?.request ?? 0}
               jumpMessageId={jumpTarget?.conversationId === activeId ? jumpTarget.messageId : null}
             />
           </Activity>
@@ -284,6 +285,7 @@ export function App() {
         activeId={activeId}
         onOpen={openChat}
         onNew={newConversation}
+        onSearch={() => navigate('history')}
         onSettings={() => navigate('settings')}
         onDelete={id => {
           const target = conversations.find(item => item.id === id)

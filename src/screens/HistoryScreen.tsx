@@ -4,7 +4,7 @@ import { NavigationBar } from '@/components/NavigationBar'
 import { groupByDay } from '@/lib/time'
 import { isPinned, sortConversations } from '@/lib/store'
 import { useLumen } from '@/state/LumenContext'
-import { search as runSearch, type SearchIndex } from '@/lib/search'
+import { buildIndex, search as runSearch, type SearchIndex } from '@/lib/search'
 import { cn } from '@/lib/cn'
 
 export function HistoryScreen({ onBack, onOpen, onNew, onJump }: {
@@ -13,20 +13,26 @@ export function HistoryScreen({ onBack, onOpen, onNew, onJump }: {
   onNew: () => void
   onJump?: (conversationId: string, messageId: string | null) => void
 }) {
-  const { conversations, searchIndex: searchIndexRef, searchStatus, buildSearchIndex } = useLumen()
+  const { conversations } = useLumen()
   const [query, setQuery] = useState('')
   const deferred = useDeferredValue(query.trim())
   const groups = useMemo(() => groupByDay(sortConversations(conversations)), [conversations])
 
-  // Build the index the first time someone actually searches, not on mount.
+  const searching = Boolean(deferred)
+  const [snapshot, setSnapshot] = useState<{ source: typeof conversations; index: SearchIndex } | null>(null)
+  // This view is lazy. Don't index while chatting or retain deleted conversations
+  // in a stale global index. Typing another character doesn't rebuild the index.
   useEffect(() => {
-    if (deferred && searchStatus === 'idle') buildSearchIndex()
-  }, [deferred, searchStatus, buildSearchIndex])
-
-  const hits = useMemo(
-    () => (searchIndexRef && deferred ? runSearch(searchIndexRef as SearchIndex, deferred) : []),
-    [searchIndexRef, deferred],
-  )
+    if (!searching) { setSnapshot(null); return }
+    let cancelled = false
+    void buildIndex(conversations, undefined, () => cancelled).then(index => {
+      if (!cancelled) setSnapshot({ source: conversations, index })
+    })
+    return () => { cancelled = true }
+  }, [conversations, searching])
+  const index = snapshot?.source === conversations ? snapshot.index : null
+  const building = searching && !index
+  const hits = useMemo(() => index && deferred ? runSearch(index, deferred) : [], [index, deferred])
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -52,14 +58,14 @@ export function HistoryScreen({ onBack, onOpen, onNew, onJump }: {
           onChange={event => setQuery(event.target.value)}
           placeholder="搜索标题、正文或书名"
           aria-label="搜索对话"
-          className="w-full bg-transparent text-[15px] outline-none placeholder:text-quiet"
+          className="w-full bg-transparent text-[16px] outline-none placeholder:text-quiet"
         />
       </label>
 
       <div className="scroll-pane min-h-0 flex-1 overscroll-contain">
         {deferred ? (
           <div className="mx-auto max-w-[680px] px-4 py-4">
-            {searchStatus === 'building' ? (
+            {building ? (
               <p role="status" className="px-1 py-2 text-[13px] text-quiet">正在建立本地索引…</p>
             ) : null}
             {hits.length ? (
@@ -82,7 +88,7 @@ export function HistoryScreen({ onBack, onOpen, onNew, onJump }: {
                   </li>
                 ))}
               </ul>
-            ) : searchStatus === 'building' ? null : (
+            ) : building ? null : (
               <p className="px-1 py-6 text-center text-[14px] text-quiet">没有匹配的内容</p>
             )}
           </div>

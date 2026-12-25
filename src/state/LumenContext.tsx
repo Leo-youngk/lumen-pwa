@@ -61,13 +61,6 @@ import {
 
 type Status = 'checking' | 'authenticated' | 'unauthenticated' | 'unavailable'
 
-/** Index shape, redeclared so the search module stays out of the shell bundle. */
-export interface SearchIndexLike {
-  entries: unknown[]
-  builtAt: number
-  size: number
-}
-
 export type ModelStatus =
   | { state: 'loading' }
   | { state: 'ready' }
@@ -117,10 +110,6 @@ interface LumenContextValue {
 
   metrics: RequestMetrics[]
   clearRequestMetrics: () => void
-  searchIndex: SearchIndexLike | null
-  searchStatus: 'idle' | 'building' | 'ready'
-  buildSearchIndex: () => void
-
   models: ModelOption[]
   modelStatus: ModelStatus
   refreshModels: () => void
@@ -232,8 +221,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   const [activeProviderId, setActiveProviderId] = useState<string | null>(() =>
     migrateLegacyProvider(loadProviders(), loadSettings()).activeId)
   const [metrics, setMetrics] = useState<RequestMetrics[]>(loadMetrics)
-  const [searchIndex, setSearchIndex] = useState<SearchIndexLike | null>(null)
-  const [searchStatus, setSearchStatus] = useState<'idle' | 'building' | 'ready'>('idle')
+
 
   // Refs mirror state so the streaming callbacks and the client header hook
   // read the newest values without being re-created (which would restart the
@@ -452,27 +440,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     if (historyReady && !streaming) persistHistory(conversations)
   }, [conversations, historyReady, streaming, persistHistory])
 
-  // Keep a built index current without rebuilding it on every keystroke.
-  useEffect(() => {
-    if (!searchIndex || searchStatus !== 'ready') return
-    const latest = conversations[0]
-    if (!latest) return
-    const timer = window.setTimeout(() => {
-      void import('@/lib/search').then(module => {
-        setSearchIndex(current => (current
-          ? module.updateIndex(current as never, {
-            id: latest.id,
-            title: latest.title,
-            updatedAt: latest.updatedAt,
-            book: latest.book ? { title: latest.book.title } : undefined,
-            messages: latest.messages.map(message => ({ id: message.id, role: message.role, content: message.content })),
-          })
-          : current))
-      }).catch(() => {})
-    }, 400)
-    return () => window.clearTimeout(timer)
-  }, [conversations, searchIndex, searchStatus])
-
   const updateSettings = useCallback((patch: Partial<Settings>) => {
     setSettings(current => ({ ...current, ...patch }))
   }, [])
@@ -531,26 +498,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     try {
       localStorage.removeItem('lumen.metrics.v1')
     } catch {}
-  }, [])
-
-  /** Build the local search index off the main thread's critical path. */
-  const buildSearchIndex = useCallback(() => {
-    setSearchStatus('building')
-    const source = conversationsRef.current.map(conversation => ({
-      id: conversation.id,
-      title: conversation.title,
-      updatedAt: conversation.updatedAt,
-      book: conversation.book ? { title: conversation.book.title } : undefined,
-      messages: conversation.messages.map(message => ({ id: message.id, role: message.role, content: message.content })),
-    }))
-    // The index code is only needed once someone actually searches.
-    void import('@/lib/search')
-      .then(module => module.buildIndex(source))
-      .then(index => {
-        setSearchIndex(index)
-        setSearchStatus('ready')
-      })
-      .catch(() => setSearchStatus('idle'))
   }, [])
 
   const connectProvider = useCallback(async (apiBaseUrl: string, apiKey: string) => {
@@ -1295,9 +1242,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     testProvider,
     metrics,
     clearRequestMetrics,
-    searchIndex,
-    searchStatus,
-    buildSearchIndex,
     models,
     modelStatus,
     refreshModels: useCallback(() => setModelRefresh(n => n + 1), []),
