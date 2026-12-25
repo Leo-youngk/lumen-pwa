@@ -1,0 +1,341 @@
+/* Loaded lazily alongside IntelligentUiBlock.tsx only when a message contains ```iui. */
+
+.lumen-iui-host {
+  margin: 0.75em 0;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--color-ink);
+}
+
+/* Isolate from prose list markers and padding rules. */
+.lumen-iui-host ul > li {
+  padding-left: 0;
+}
+
+.lumen-iui-host ul > li::before {
+  content: none;
+}
+
+/* 360px mobile overflow guards & native Lumen integration. */
+.lumen-iui-host .iui-root {
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: clip;
+  font-size: 0.9375rem;
+  line-height: 1.55;
+  color: var(--color-ink);
+}
+
+.lumen-iui-host :is(.iui-card, .iui-box, .iui-grid, .iui-row, .iui-chart, .iui-stat) {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.lumen-iui-host .iui-root svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.lumen-iui-host :is([data-slot='tabs-list'], .iui-table, .iui-code) {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.lumen-iui-host :is([data-slot='tabs-list'], .iui-table, .iui-code)::-webkit-scrollbar {
+  display: none;
+}
+
+.lumen-iui-host .iui-root :is(input, textarea, select) {
+  font-size: max(14px, 0.875rem);
+}
+
+@media (pointer: coarse) {
+  .lumen-iui-host .iui-root :is(input[type='text'], input[type='number'], textarea) {
+    font-size: 16px;
+  }
+}
+
+.lumen-iui-host .iui-card {
+  border-color: var(--color-edge);
+  background: var(--color-surface);
+  box-shadow: none;
+}
+
+.lumen-iui-host [data-slot='slider-track'] {
+  background: var(--separator-strong);
+  height: 4px;
+  border-radius: 9999px;
+}
+
+.lumen-iui-host [data-slot='slider-indicator'] {
+  background: var(--color-action);
+  border-radius: 9999px;
+}
+
+.lumen-iui-host [data-slot='slider-thumb'] {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: var(--color-surface);
+  border: 1.5px solid var(--color-action);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 22%);
+  cursor: pointer;
+}
+
+.lumen-iui-host [data-slot='slider-thumb']:focus-within {
+  outline: 2px solid var(--color-action);
+  outline-offset: 2px;
+}
+
+.lumen-iui-host [data-slot='tabs-list'] {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--color-field);
+  border: 1px solid var(--color-edge);
+  margin-bottom: 0.65rem;
+}
+
+.lumen-iui-host [data-slot='tabs-tab'] {
+  padding: 0.3rem 0.7rem;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lumen-iui-host [data-slot='tabs-tab'][data-selected],
+.lumen-iui-host [data-slot='tabs-tab'][aria-selected='true'] {
+  background: var(--color-surface);
+  color: var(--color-ink);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 10%);
+}
+
+.lumen-iui-host [data-slot='button'] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-height: 34px;
+  padding: 0.38rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--color-edge-strong);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lumen-iui-host [data-slot='button']:is([data-variant='solid'], [data-variant='primary']) {
+  background: var(--color-brand);
+  border-color: var(--color-brand);
+  color: var(--color-brand-contrast);
+}
+
+.lumen-iui-host [data-slot='button'][data-variant='soft'] {
+  background: var(--color-field);
+  border-color: transparent;
+  color: var(--color-ink);
+}
+
+.lumen-iui-host [data-slot='button'][data-variant='ghost'] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--color-secondary);
+}
+
+.lumen-iui-host [data-slot='button'][data-variant='accent'] {
+  background: var(--color-action);
+  border-color: var(--color-action);
+  color: var(--color-action-ink);
+}
+
+.lumen-iui-host [data-slot='button']:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Keep empty streaming blocks calm instead of collapsing to zero height. */
+.lumen-iui-host .iui-root[data-streaming][data-empty] {
+  min-height: 2.5rem;
+  justify-content: center;
+}
+
+.lumen-iui-host .iui-root[data-streaming][data-empty]::after {
+  content: '正在构建交互组件…';
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px dashed var(--separator-strong);
+  border-radius: 12px;
+  font-size: 12.5px;
+  color: var(--color-quiet);
+  background: var(--color-field);
+}
+
+.lumen-iui-status {
+  margin-top: 0.4rem;
+  font-size: 12px;
+  color: var(--color-quiet);
+}
+
+/* Post-stream validation bar: native <details> disclosure matching Lumen tokens. */
+.lumen-iui-issues {
+  margin-top: 0.5rem;
+  border-radius: 11px;
+  border: 1px solid var(--color-edge);
+  background: var(--color-field);
+  color: var(--color-secondary);
+  font-size: 12.5px;
+  overflow: hidden;
+}
+
+.lumen-iui-issues > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.5rem 0.75rem;
+  cursor: pointer;
+  color: var(--color-quiet);
+  user-select: none;
+}
+
+.lumen-iui-issues > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lumen-iui-issues > summary::before {
+  content: '';
+  inline-size: 0.42rem;
+  block-size: 0.42rem;
+  flex-shrink: 0;
+  border-right: 1.6px solid currentColor;
+  border-bottom: 1.6px solid currentColor;
+  transform: rotate(-45deg);
+  margin-right: 0.1rem;
+}
+
+.lumen-iui-issues[open] > summary::before {
+  transform: rotate(45deg);
+  margin-top: -0.15rem;
+}
+
+.lumen-iui-issues::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.lumen-iui-issues:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .lumen-iui-issues > summary::before {
+    transition: transform 0.18s ease;
+  }
+
+  .lumen-iui-issues::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 0.22s;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
+
+.lumen-iui-issues__body {
+  padding: 0 0.75rem 0.7rem;
+  border-top: 1px solid var(--color-edge);
+}
+
+.lumen-iui-issues__list {
+  margin: 0.55rem 0 0;
+  padding-left: 1rem;
+  list-style: disc;
+  color: var(--color-secondary);
+  line-height: 1.5;
+}
+
+.lumen-iui-issues__list > li {
+  margin: 0.2rem 0;
+  padding-left: 0;
+}
+
+.lumen-iui-issues__list > li::before {
+  content: none;
+}
+
+.lumen-iui-issues__actions {
+  margin-top: 0.6rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.lumen-iui-issues__repair {
+  min-height: 32px;
+  padding: 0.25rem 0.75rem;
+  border-radius: 9px;
+  border: 1px solid var(--color-edge-strong);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.lumen-iui-issues__repair:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.lumen-iui-issues__raw {
+  margin-top: 0.5rem;
+  border-radius: 8px;
+  border: 1px solid var(--color-edge);
+  background: var(--color-surface);
+}
+
+.lumen-iui-issues__raw > summary {
+  list-style: none;
+  padding: 0.35rem 0.6rem;
+  font-size: 12px;
+  color: var(--color-quiet);
+  cursor: pointer;
+}
+
+.lumen-iui-issues__raw > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lumen-iui-issues__raw pre {
+  margin: 0;
+  padding: 0.5rem 0.6rem;
+  border-top: 1px solid var(--color-edge);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lumen-iui-issues__raw pre > code {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: inherit;
+}

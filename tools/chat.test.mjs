@@ -499,3 +499,46 @@ test('a chat without an explicit model never reaches the provider', async t => {
   assert.equal((await response.json()).code, 'model_required')
   assert.equal(upstream.mock.callCount(), 0)
 })
+
+test('Worker merges IUI prompt across all four protocols without overwriting EPUB system and omits on text-only', async t => {
+  const login = await loginHeaders()
+  const captured = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    captured.push({ url: String(url), body: JSON.parse(options.body) })
+    const body = url.includes(':streamGenerateContent')
+      ? frame({ candidates: [{ index: 0, content: { parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] })
+      : url.endsWith('/responses')
+        ? frame({ type: 'response.completed', response: { output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }] } })
+        : url.endsWith('/messages')
+          ? frame({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'OK' } }) + frame({ type: 'message_stop' })
+          : frame({ choices: [{ delta: { content: 'OK' }, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n'
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+  })
+
+  const epub = 'EPUB_BOOK_SYSTEM_MARKER'
+  await (await send(login, { ...question, provider_protocol: 'chat-completions', system: epub, generative_ui_mode: 'auto' })).text()
+  await (await send(login, { ...question, provider_protocol: 'responses', system: epub, generative_ui_mode: 'visual-first' })).text()
+  await (await send(login, { ...question, provider_protocol: 'messages', system: epub, generative_ui_mode: 'auto' })).text()
+  await (await send(login, { ...question, model: 'gemini-3.8-flash', provider_protocol: 'gemini', system: epub, generative_ui_mode: 'auto' })).text()
+  await (await send(login, { ...question, provider_protocol: 'chat-completions', system: epub, generative_ui_mode: 'text-only' })).text()
+  await (await send(login, { ...question, provider_protocol: 'chat-completions' })).text()
+
+  const chatSys = captured[0].body.messages[0].content
+  assert.ok(chatSys.startsWith(epub))
+  assert.match(chatSys, /意图路由（auto）/)
+
+  const respSys = captured[1].body.instructions
+  assert.ok(respSys.startsWith(epub))
+  assert.match(respSys, /意图路由（visual-first）/)
+
+  const msgSys = captured[2].body.system
+  assert.ok(msgSys.startsWith(epub))
+  assert.match(msgSys, /```iui/)
+
+  const gemSys = captured[3].body.systemInstruction.parts[0].text
+  assert.ok(gemSys.startsWith(epub))
+  assert.match(gemSys, /意图路由（auto）/)
+
+  assert.equal(captured[4].body.messages[0].content, epub)
+  assert.equal(captured[5].body.messages[0].role, 'user')
+})

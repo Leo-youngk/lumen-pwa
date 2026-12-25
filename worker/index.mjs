@@ -1,6 +1,7 @@
 import { handleEpub } from './epub.mjs';
 import { createParser } from 'eventsource-parser';
 import { goBaseUrl, isOpenCodeGo, providerRoute, providerProtocol, providerReasoningParams, providerChatUrl, providerModelsUrl, providerAuthHeaders, isDirectOpenAi, isDirectGemini, geminiThinkingConfig, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
+import { mergeSystemPrompt } from './iui-prompt.mjs';
 
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
@@ -306,7 +307,11 @@ async function handleChat(request, env) {
   }
   const messages = normalizeMessages(payload.messages);
   if (!messages) return json({ error: "\u81F3\u5C11\u9700\u8981\u4E00\u6761\u6709\u6548\u7684 user \u6216 assistant \u6D88\u606F\u3002" }, 400);
-  const system = typeof payload.system === "string" ? payload.system : "";
+  const rawSystem = typeof payload.system === "string" ? payload.system : "";
+  const uiMode = payload.generative_ui_mode === "auto" || payload.generative_ui_mode === "visual-first" || payload.generative_ui_mode === "text-only"
+    ? payload.generative_ui_mode
+    : "text-only";
+  const system = mergeSystemPrompt(rawSystem, uiMode);
   if (system.length > MAX_SYSTEM_LENGTH) return json({ error: "原文请求过大，无法完整发送。" }, 413);
   const { baseUrl, source: baseUrlSource, error: baseUrlError } = upstreamBaseUrl(request, env);
   if (baseUrlError) {
@@ -400,7 +405,7 @@ async function handleChat(request, env) {
   const abortUpstream = () => upstreamController.abort(request.signal.reason);
   request.signal.addEventListener("abort", abortUpstream, { once: true });
   if (request.signal.aborted) abortUpstream();
-  const firstContentTimeout = system || maxTokens >= 32768 || (payload.reasoning_effort && payload.reasoning_effort !== "none")
+  const firstContentTimeout = rawSystem || maxTokens >= 32768 || (payload.reasoning_effort && payload.reasoning_effort !== "none")
     ? 300_000 : FIRST_BYTE_TIMEOUT_MS;
   const { readable, writable } = new TransformStream();
   const writer = writable.getWriter();

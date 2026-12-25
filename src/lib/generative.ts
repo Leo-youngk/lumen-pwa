@@ -97,12 +97,30 @@ export function parseUiBlock(body: string): ValidatedBlockEnvelope | null {
   }
 }
 
+function plainIuiText(body: string): string {
+  const cleaned = body
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<(?:state|derive|query|divider|spacer|icon)\b[^>]*\/?>/gi, '')
+    .replace(/\{#(?:if|each)[^}]*\}/g, '')
+    .replace(/\{:(?:else)[^}]*\}/g, '')
+    .replace(/\{\/(?:if|each)\}/g, '')
+    .replace(/\{@const[^}]*\}/g, '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\{[^{}]*\}/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  return cleaned || '[交互组件]'
+}
+
 /**
- * Readable text for an answer: UI blocks become their declared fallback, so a
- * copied answer never contains raw JSON.
+ * Readable text for an answer: UI blocks become their declared fallback or
+ * readable text extracted from `iui` markup, so a copied answer never contains
+ * raw JSON or raw markup tags.
  */
 export function plainAnswerText(source: string): string {
-  return splitAnswerContent(source)
+  const withIuiReplaced = source.replace(/```iui[^\n]*\n([\s\S]*?)\n?```/g, (_, body: string) => plainIuiText(body))
+  return splitAnswerContent(withIuiReplaced)
     .map(segment => (segment.kind === 'markdown' ? segment.text : segment.envelope.fallback))
     .join('\n\n')
     .trim()

@@ -1,5 +1,5 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useState, useSyncExternalStore } from 'react'
-import type { Message } from '@/lib/store'
+import type { Message, ThemeName } from '@/lib/store'
 import { readStreamReasoning, readStreamText, subscribeStream } from '@/state/streamStore'
 import { cn } from '@/lib/cn'
 import { Icon } from './Icon'
@@ -11,7 +11,7 @@ const AnswerOutline = lazy(() =>
 )
 
 /**
- * The Markdown pipeline and the twelve UI renderers load the first time an
+ * The Markdown pipeline and the UI renderers load the first time an
  * answer is rendered. A cold start has no answers, so none of it belongs in the
  * shell bundle.
  */
@@ -97,6 +97,10 @@ export const AssistantBubble = memo(function AssistantBubble({
   fontSize,
   lineHeight,
   paragraphSpacing,
+  conversationId,
+  theme,
+  canSend,
+  onSend,
   onRetry,
   onContinue,
   onBranch,
@@ -107,6 +111,10 @@ export const AssistantBubble = memo(function AssistantBubble({
   fontSize: number
   lineHeight: number
   paragraphSpacing?: number
+  conversationId?: string
+  theme?: ThemeName
+  canSend?: boolean
+  onSend?: (text: string) => void
   onRetry?: () => void
   onContinue?: () => void
   onBranch?: () => void
@@ -197,7 +205,16 @@ export const AssistantBubble = memo(function AssistantBubble({
             </Suspense>
           ) : null}
           <Suspense fallback={<AnswerSkeleton />}>
-            <Markdown source={content} streaming={streaming} paragraphSpacing={paragraphSpacing} />
+            <Markdown
+              source={content}
+              streaming={streaming}
+              paragraphSpacing={paragraphSpacing}
+              conversationId={conversationId}
+              messageId={message.id}
+              theme={theme}
+              canSend={canSend}
+              onSend={onSend}
+            />
           </Suspense>
           {streaming ? (
             <span

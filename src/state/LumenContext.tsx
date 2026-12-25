@@ -802,12 +802,18 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         }
         const modelLimit = selectedModel?.outputTokens ?? Infinity
         let maxOutput = requestedOutput === undefined ? undefined : Math.min(requestedOutput, modelLimit)
+        const uiMode = currentSettings.generativeUiMode ?? 'auto'
         const writeAnswer = async (system?: string, splitInsteadOfRetry?: (failure: unknown) => boolean) => {
           setReadingProgress({ stage: 'answer', done: 0, total: 0 })
           await retryModel(
             () => {
               answerStarted = false
-              return chat({ messages, system, max_tokens: maxOutput }, controller.signal, true)
+              return chat({
+                messages,
+                system,
+                ...(uiMode !== 'text-only' ? { generative_ui_mode: uiMode } : {}),
+                max_tokens: maxOutput,
+              }, controller.signal, true)
             },
             controller.signal,
             {
@@ -898,8 +904,9 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         } else {
           if (maxOutput !== undefined && selectedModel.contextTokens) {
             const encoder = new TextEncoder()
+            const promptReserve = uiMode === 'text-only' ? 1024 : 2600
             const input = messages.reduce((total, message) =>
-              total + encoder.encode(message.content + (message.reasoning_content ?? '')).length + 12, 1024)
+              total + encoder.encode(message.content + (message.reasoning_content ?? '')).length + 12, promptReserve)
             maxOutput = Math.min(maxOutput, selectedModel.contextTokens - input)
             if (maxOutput < 16) throw new Error('对话历史占用了模型的上下文，请新建对话后重试。')
           }

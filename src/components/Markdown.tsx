@@ -1,4 +1,4 @@
-import { memo, useDeferredValue, useMemo, useState, type ReactNode } from 'react'
+import { Suspense, createContext, lazy, memo, useContext, useDeferredValue, useMemo, useState, type ReactNode } from 'react'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import remarkCjkFriendly from 'remark-cjk-friendly'
@@ -8,6 +8,39 @@ import { MathBlock } from './Math'
 import { MathErrorBoundary } from './MathErrorBoundary'
 import { GenerativeBlock } from './GenerativeBlock'
 import { parseUiBlock } from '@/lib/generative'
+import { extractIuiFences } from '@/lib/iuiStorage'
+import type { ThemeName } from '@/lib/store'
+
+const IntelligentUiBlock = lazy(() =>
+  import('./IntelligentUiBlock').then(module => ({ default: module.IntelligentUiBlock })),
+)
+
+interface MarkdownIuiContextValue {
+  conversationId?: string
+  messageId?: string
+  theme?: ThemeName
+  canSend?: boolean
+  onSend?: (text: string) => void
+  messageStreaming: boolean
+  resolveBlockIndex: (body: string) => number
+}
+
+const MarkdownIuiContext = createContext<MarkdownIuiContextValue>({
+  messageStreaming: false,
+  resolveBlockIndex: () => 0,
+})
+
+function IuiSkeleton() {
+  return (
+    <div
+      role="status"
+      className="my-3 flex items-center gap-2 rounded-[15px] border border-dashed border-(--separator-strong) bg-field px-3.5 py-3 text-[12.5px] text-quiet"
+    >
+      <span className="size-2.5 animate-pulse rounded-full bg-(--separator-strong)" />
+      正在加载交互组件…
+    </div>
+  )
+}
 
 const remarkPlugins = [
   remarkCjkFriendly,
@@ -56,6 +89,26 @@ function UiBlock({ body, incomplete }: { body: string; incomplete: boolean }) {
   )
 }
 
+function IuiFenceBlock({ body, incomplete }: { body: string; incomplete: boolean }) {
+  const ctx = useContext(MarkdownIuiContext)
+  const blockIndex = ctx.resolveBlockIndex(body)
+  const storageKey = ctx.conversationId && ctx.messageId
+    ? `${ctx.conversationId}:${ctx.messageId}:${blockIndex}`
+    : undefined
+  return (
+    <Suspense fallback={<IuiSkeleton />}>
+      <IntelligentUiBlock
+        source={body}
+        streaming={incomplete && ctx.messageStreaming}
+        theme={ctx.theme}
+        storageKey={storageKey}
+        canSend={ctx.canSend}
+        onSend={ctx.onSend}
+      />
+    </Suspense>
+  )
+}
+
 function MarkdownCode({ className, children }: React.ComponentProps<'code'>) {
   const incomplete = useIsCodeFenceIncomplete()
   const text = String(children ?? '').replace(/\n$/, '')
@@ -64,6 +117,9 @@ function MarkdownCode({ className, children }: React.ComponentProps<'code'>) {
     return <MathBlock tex={text} display={classes.includes('math-display')} />
   }
   const language = /language-([\w+-]+)/.exec(className ?? '')?.[1]
+  if (language === 'iui') {
+    return <IuiFenceBlock body={text} incomplete={incomplete} />
+  }
   if (language === 'lumen-ui') {
     return <UiBlock body={text} incomplete={incomplete} />
   }
@@ -238,15 +294,41 @@ export const Markdown = memo(function Markdown({
   source,
   streaming,
   paragraphSpacing,
+  conversationId,
+  messageId,
+  theme,
+  canSend,
+  onSend,
 }: {
   source: string
   streaming: boolean
   /** Extra space between blocks, in px. Comes from the reading settings. */
   paragraphSpacing?: number
+  conversationId?: string
+  messageId?: string
+  theme?: ThemeName
+  canSend?: boolean
+  onSend?: (text: string) => void
 }) {
   const deferred = useDeferredValue(source)
   const text = streaming ? deferred : source
   const prepared = useMemo(() => preparedMath(text), [text])
+  const iuiFences = useMemo(() => extractIuiFences(prepared), [prepared])
+  const iuiContext = useMemo<MarkdownIuiContextValue>(() => ({
+    conversationId,
+    messageId,
+    theme,
+    canSend,
+    onSend,
+    messageStreaming: streaming,
+    resolveBlockIndex: (body: string) => {
+      const exact = iuiFences.find(fence => fence.body === body)
+      if (exact) return exact.index
+      const trimmed = body.trim()
+      const loose = iuiFences.find(fence => fence.body.trim() === trimmed)
+      return loose ? loose.index : 0
+    },
+  }), [conversationId, messageId, theme, canSend, onSend, streaming, iuiFences])
   // Definitions and references must be available to all paragraphs of the message.
   const splitBlocks = !/^\s{0,3}\[[^\n\]]+\]:/m.test(prepared)
   return (
@@ -254,22 +336,24 @@ export const Markdown = memo(function Markdown({
       className="lumen-prose lumen-prose--chat"
       style={paragraphSpacing ? { ['--prose-gap' as string]: `${paragraphSpacing}px` } : undefined}
     >
-      <MathErrorBoundary fallback={source}>
-        <Streamdown
-          mode={streaming && splitBlocks ? 'streaming' : 'static'}
-          isAnimating={streaming}
-          parseIncompleteMarkdown
-          normalizeHtmlIndentation={false}
-          controls={false}
-          components={components}
-          remarkPlugins={remarkPlugins}
-          rehypePlugins={rehypePlugins}
-          skipHtml
-          urlTransform={urlTransform}
-        >
-          {prepared}
-        </Streamdown>
-      </MathErrorBoundary>
+      <MarkdownIuiContext.Provider value={iuiContext}>
+        <MathErrorBoundary fallback={source}>
+          <Streamdown
+            mode={streaming && splitBlocks ? 'streaming' : 'static'}
+            isAnimating={streaming}
+            parseIncompleteMarkdown
+            normalizeHtmlIndentation={false}
+            controls={false}
+            components={components}
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={rehypePlugins}
+            skipHtml
+            urlTransform={urlTransform}
+          >
+            {prepared}
+          </Streamdown>
+        </MathErrorBoundary>
+      </MarkdownIuiContext.Provider>
     </div>
   )
 })

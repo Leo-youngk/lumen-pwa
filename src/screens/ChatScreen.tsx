@@ -78,6 +78,14 @@ export function ChatScreen({
   const generating = streamingId === active?.id
   const modelReady = modelStatus.state === 'ready' && Boolean(model)
   const canRetry = !streaming && !uploading && modelReady
+  const canSendIui = !streaming && !uploading && !readingProgress && modelReady
+  const handleIuiSend = useCallback((text: string) => {
+    if (!canSendIui) return
+    stick.current = true
+    setBelowFold(false)
+    void send(text)
+    if (!active) onSent()
+  }, [active, canSendIui, onSent, send])
   const last = messages.at(-1)
   const canContinue = last?.role === 'assistant' && last.incomplete && Boolean(last.content.trim())
   if (draftScope !== conversationKey) {
@@ -242,6 +250,10 @@ export function ChatScreen({
                   fontSize={settings.fontSize}
                   lineHeight={settings.lineHeight}
                   paragraphSpacing={settings.paragraphSpacing}
+                  conversationId={active.id}
+                  theme={settings.theme}
+                  canSend={canSendIui}
+                  onSend={handleIuiSend}
                   onRetry={index === messages.length - 1 && canRetry ? retry : undefined}
                   onContinue={index === messages.length - 1 && canRetry && canContinue && !error ? continueAnswer : undefined}
                   onBranch={index === messages.length - 1 ? () => { branchConversation(active!.id, message.id); onSent() } : undefined}

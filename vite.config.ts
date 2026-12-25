@@ -51,14 +51,18 @@ export default defineConfig({
       // production build keeps the single-app entry so `lab/` and its fixtures
       // never ship.
       input: process.env.LAB === '1'
-        ? { main: fileURLToPath(new URL('./index.html', import.meta.url)), lab: fileURLToPath(new URL('./lab/index.html', import.meta.url)) }
+        ? {
+            main: fileURLToPath(new URL('./index.html', import.meta.url)),
+            lab: fileURLToPath(new URL('./lab/index.html', import.meta.url)),
+            iui: fileURLToPath(new URL('./lab/iui.html', import.meta.url)),
+          }
         : undefined,
       output: {
         // Split the heavy, conditionally-used libraries out of the shell so a
         // cold start downloads only what the first screen needs.
         manualChunks(id) {
           if (id.includes('node_modules')) {
-            if (id.includes('react-dom') || id.includes('/react/')) return 'react'
+            if (/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) return 'react'
             // The Markdown pipeline (remark/rehype/unified/mdast/hast) is only
             // needed once a message exists; it is imported lazily anyway, and
             // naming it keeps it out of the entry chunk.

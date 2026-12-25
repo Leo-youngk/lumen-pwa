@@ -119,7 +119,7 @@ export function SettingsScreen({
               />
             </List>
 
-            <List header="生成式界面" footer="智能选择只在图表、关系、参数探索等场景生成组件；纯文本模式不注入组件目录。">
+            <List header="交互式回答（Intelligent UI）" footer="智能选择会在多方案权衡、参数模拟、数据对比等场景流式生成交互组件，代码与简短问答保持纯文本；纯文本模式零提示词注入、零额外 Token。旧版历史组件开关仅用于兼容历史 lumen-ui 消息。">
               <Row
                 icon="sliders"
                 label="显示模式"

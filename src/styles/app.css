@@ -1,4 +1,5 @@
 @import 'tailwindcss';
+@layer theme, base, prose, ui-sdk, iui, components, utilities;
 
 /*
  * Lumen design tokens.
@@ -494,6 +495,7 @@
  * - `letter-spacing: 0.02em` is there for CJK, where the default tracking makes
  *   long Chinese paragraphs feel cramped.
  */
+@layer prose {
 .lumen-prose {
   --prose-gap: 0.5em;
   /* 1.15 puts h1 at 1.5× the body size, h2 at 1.368×, h3 at 1.184× — the
@@ -822,4 +824,5 @@
   color: var(--color-quiet) !important;
   font-family: var(--font-mono);
   font-size: 0.9em;
+}
 }
