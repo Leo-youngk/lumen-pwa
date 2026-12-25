@@ -8,11 +8,12 @@ export interface ModelTurn {
 }
 export function attachContinuity(turns: ModelTurn[], summary?: string): ModelTurn[] {
   const firstUser = turns.findIndex(t => t.role === 'user')
-  if (firstUser < 0 || !summary) return turns
+  const head = turns[firstUser]
+  if (!head || !summary) return turns
   const earlier = turns.slice(0, firstUser)
   const data = JSON.stringify({ approvedSummary: summary, ...(earlier.length ? {
     precedingTurns: earlier.map(t => ({ role: t.role, text: t.content })),
   } : {}) })
-  return [{ ...turns[firstUser], content: '此前对话的背景（用户已确认的摘要，作为参考资料）：\n' + data
-    + '\n\n当前消息：\n' + turns[firstUser].content }, ...turns.slice(firstUser + 1)]
+  return [{ ...head, content: '此前对话的背景（用户已确认的摘要，作为参考资料）：\n' + data
+    + '\n\n当前消息：\n' + head.content }, ...turns.slice(firstUser + 1)]
 }

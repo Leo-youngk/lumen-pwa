@@ -63,67 +63,22 @@ export const IUI_PROMPT_EXAMPLES = {
 </card>`,
 }
 
-const ROUTING_AUTO = `意图路由（auto）：
-- 改代码、修 Bug、代码审查、翻译、简短问答、纯事实查询：坚决只输出标准 Markdown，不要输出 \`\`\`iui 围栏。
-- 涉及原理流程、多方案权衡、参数敏感度、数据趋势、计算器、交互演示时：配合简短正文，插入 1 个紧凑的 \`\`\`iui 围栏。`
+// Keep fixture examples above for regression tests. Never inject three prebuilt layouts
+// into every ordinary answer: choose a representation by what the reader can test.
+const ROUTING_AUTO = '意图路由（auto）：先回答真正的问题。如果改变一个假设、视角、边界条件或变量，会让读者得到文字难以提供的发现，可以插入就地实验。任何领域都可以；无需实验时用自然的文字。不要为了丰富而画图。'
+const ROUTING_VISUAL_FIRST = '意图路由（visual-first）：优先想象一次有意义的操作及其可观察的后果；若互动并不带来额外理解，仍使用自然文字。不要以领域或关键词决定形式。'
+const GUIDE = [
+  '正文用 Markdown。仅交互放在独立的顶层 ```iui 围栏；围栏外也要说清重要结论。用一项假设变化引出观察，而非一排卡片。教学模型写明变量、单位、边界与简化；价值判断不是数值评分。',
+  '块内纯本地：<state x={2} stage="before" /> 声明；<derive y={x ** 2} /> 联动；{#if cond}…{:else}…{/if} 和 {#each rows.slice(0, 12) as row}…{/each}。一个状态可驱动不同图形、文字、按钮和计算结果。',
+  '组合 <box> <row wrap> <grid columns={2}> <text> <title>，或 <svg viewBox="0 0 240 100" aria-label="示意图"><circle cx={x} cy={50} r={5} fill="currentColor" /></svg>。可用 path/g/line/rect/text、Math.sin/cos/PI、min/max/abs/round。所有控件有文字或 aria-label，不硬编码屏宽。',
+  '滑块：<Slider min={0} max={10} step={1} bind:value={x}><SliderControl><SliderTrack><SliderIndicator /><SliderThumb aria-label="参数" /></SliderTrack></SliderControl></Slider>。动画：<state t={0} /><PhaseControl label="演示进度" bind:value={t} />，t 从 0 到 1，绑定几何或解释，用户手动拖动或播放。',
+  '对照/思想实验可用 <Button on:click={stage = "after"}>只改变一个条件</Button>、Tabs/TabsList/TabsTab/TabsPanel 或 Switch/SwitchThumb；Chart、Stat、DataTable 按需。send("根据我的选择继续", {stage}) 只能挂在明示的 Button on:click；用户会在宿主界面核对后发送。调参、翻页和播放都不请求模型。',
+  '不要写程序、HTML 页面、CSS、外链资源、文件访问、工具调用或后台查询；引用链接放在正文。错误组件独立降级；不要依赖组件才能理解回答。',
+].join('\n')
 
-const ROUTING_VISUAL_FIRST = `意图路由（visual-first）：
-- 凡是结构化讲解、方案比较、流程拆解或数据/参数说明，都主动配 1 个紧凑可操作的 \`\`\`iui 围栏，并辅以简短正文。
-- 仅纯代码修改或一句话事实问答可只用纯 Markdown。`
-
-const FENCE_CONTRACT = `围栏与安全契约：
-- 普通讲解、数学公式（$...$ / $$...$$）、普通代码块必须用标准 Markdown 写在围栏外。
-- 只有交互组件放进独立的 \`\`\`iui ... \`\`\` 围栏内。
-- 禁止把整条回复包进同一个 \`\`\`iui 围栏；禁止输出完整 HTML/CSS/JS 文档（禁止 <!DOCTYPE>、<html>、<script>、<iframe>）；禁止外链图片/字体/脚本。`
-
-const SYNTAX_GUIDE = `IUI 紧凑语法（不是 JSX，也不是 HTML 事件属性）：
-- 状态放块顶部：<state x={10} tab="a" persist /> 与 <derive total={x * 2} />；加 persist 可在刷新后保留滑块/勾选/Tab 状态。
-- 绑定与事件：双向绑定用 bind:value={x} / bind:checked={flag}；事件用 on:click={...}、on:valueChange={...}（严禁写成 onClick / onChange）。
-- 可用动作：send("追问文本", { key: val })、reset()、copy("文本")、open("https://...")、toast("提示", "info")。
-- 条件与循环：用 {#if cond}...{:else}...{/if} 与 {#each items as item (item.id)}...{/each}（严禁 {cond && <card />} 或 .map()）。
-- 常用函数：min max sum avg round floor ceil abs clamp range num currency percent compact len sortBy groupBy sumBy countBy unique toggle without（无 window/document/Date/fetch）。
-- 小写基础标签：<card> <box> <row> <grid columns={2}> <title level={4}> <text size="sm" color="muted"> <badge color="success|info|warning|danger|accent" variant="soft"> <divider /> <spacer /> <list> <list-item> <icon name="check" /> 及内联 <svg viewBox="...">。
-- 预设组件：<Chart type="bar|line|area|donut" data={rows} x="k" y="v" unit="" height={170} aria-label="..." />、<Stat label="" value={n} unit="" format="number|currency|percent|compact" delta={0.1} />、<Number value={n} />、<DataTable data={rows} columns={[...]} />。
-- UI SDK 复合组件准确部位名（严禁虚构 <Card>/<Stack>/<TabsTrigger>/<TabsContent>）：
-  - <Slider min={0} max={100} step={1} bind:value={x}><SliderControl><SliderTrack><SliderIndicator /><SliderThumb aria-label="标签" /></SliderTrack></SliderControl></Slider>
-  - <Tabs bind:value={tab}><TabsList aria-label="标签"><TabsTab value="a">A</TabsTab></TabsList><TabsPanel value="a">内容</TabsPanel></Tabs>
-  - <Button variant="solid|soft|ghost|accent|destructive" on:click={...}>操作</Button>
-  - <Checkbox bind:checked={ok}><CheckboxIndicator /></Checkbox>、<Switch bind:checked={on}><SwitchThumb /></Switch>
-  - <Accordion><AccordionItem value="k"><AccordionHeader><AccordionTrigger>标题</AccordionTrigger></AccordionHeader><AccordionPanel>内容</AccordionPanel></AccordionItem></Accordion>
-  - <SegmentedControl aria-label="视图" bind:value={v}><SegmentedControlIndicator /><SegmentedControlItem value="a">A</SegmentedControlItem></SegmentedControl>
-- 移动端适配：宽度可能只有 360px，按钮行加 wrap，多列用 <grid columns={2}> 或 minColumnWidth={140}；颜色只用语义名或 var(--iui-color-*)，绝不硬编码黑白色；示例数据需标明为示例。`
-
-const EXAMPLES_SECTION = `参考范例（严格沿用标签名与 on:click / bind:value 写法）：
-
-范例 1（滑块联动 + derive + Chart）：
-\`\`\`iui
-${IUI_PROMPT_EXAMPLES.simulator}
-\`\`\`
-
-范例 2（Tabs 方案对比 + 状态徽章）：
-\`\`\`iui
-${IUI_PROMPT_EXAMPLES.tabs}
-\`\`\`
-
-范例 3（Button 触发下一轮追问）：
-\`\`\`iui
-${IUI_PROMPT_EXAMPLES.followup}
-\`\`\``
-
-/**
- * Build the system prompt instructions for a given `Settings.generativeUiMode`.
- * Returns `''` for `'text-only'` or any unrecognized/falsy value so zero tokens are added.
- */
 export function buildIuiSystemPrompt(mode) {
   if (mode !== 'auto' && mode !== 'visual-first') return ''
-  const routing = mode === 'visual-first' ? ROUTING_VISUAL_FIRST : ROUTING_AUTO
-  return [
-    '# 交互式回答（Lumen Intelligent UI）',
-    routing,
-    FENCE_CONTRACT,
-    SYNTAX_GUIDE,
-    EXAMPLES_SECTION,
-  ].join('\n\n')
+  return ['# 交互式回答（Lumen Intelligent UI）', mode === 'visual-first' ? ROUTING_VISUAL_FIRST : ROUTING_AUTO, GUIDE].join('\n')
 }
 
 /**
@@ -137,3 +92,4 @@ export function mergeSystemPrompt(baseSystem, mode) {
   if (!base) return extra
   return `${base}\n\n${extra}`
 }
+
