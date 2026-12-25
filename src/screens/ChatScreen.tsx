@@ -218,13 +218,19 @@ export function ChatScreen({
     const node = feed.current
     if (!node) return
     const distance = node.scrollHeight - node.scrollTop - node.clientHeight
-    const follow = !newerCount && distance < 90
+    const sel = window.getSelection()
+    const selecting = !!sel && !sel.isCollapsed && node.contains(sel.anchorNode)
+    const follow = !selecting && !newerCount && distance < 90
     stick.current = follow
     setBelowFold(Boolean(newerCount) || distance > 180)
     // Only coordinates/IDs, bounded and in memory; never send scroll data upstream.
     const cache = positions.current
     if (!cache.has(conversationKey) && cache.size >= 32) cache.delete(cache.keys().next().value!)
-    cache.set(conversationKey, { start: pageStart, top: node.scrollTop, stick: follow, anchor: follow ? undefined : firstVisibleAnchor(node) })
+    const anchor = follow ? undefined : firstVisibleAnchor(node)
+    // WebKit does not always apply native scroll anchoring when lazy Markdown
+    // replaces skeletons above the viewport. Keep the item, not the old pixel.
+    pinnedAnchor.current = anchor
+    cache.set(conversationKey, { start: pageStart, top: node.scrollTop, stick: follow, anchor })
   }, [conversationKey, newerCount, pageStart])
 
   function goToTail() {
