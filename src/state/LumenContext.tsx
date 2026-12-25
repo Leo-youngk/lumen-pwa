@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { ApiError, LumenClient, type ModelOption } from '@/lib/api'
+import { ApiError, LumenClient, type ChatEvent, type ModelOption, type ResearchSource, type ResearchStep } from '@/lib/api'
 import { clearChatDraft } from '@/hooks/useChatDraft'
 import { parseMemoryCue, publishCue } from '@/lib/memoryCue'
 import { contextForTurn, suggestionsEnabled } from '@/lib/personalMemory'
@@ -38,7 +38,15 @@ import {
 } from '@/lib/metrics'
 import type { NoteCache } from '@/lib/readingCache'
 import { digestOf, usableSnapshot } from '@/lib/compact'
-import { endStream, pushStreamReasoning, pushStreamText, readStream, startStream } from '@/state/streamStore'
+import {
+  endStream,
+  pushStreamReasoning,
+  pushStreamResearchSteps,
+  pushStreamText,
+  readStream,
+  setStreamSources,
+  startStream,
+} from '@/state/streamStore'
 import {
   DEFAULT_SETTINGS,
   KEYS,
@@ -83,11 +91,16 @@ interface ModelCatalog {
   status: ModelStatus
 }
 
-function modelConnection(profile: Pick<ProviderProfile, 'baseUrl' | 'apiKey' | 'protocol' | 'modelId'> | null, legacyHeaders: Record<string, string> = {}): ModelConnection {
+function modelConnection(
+  profile: (Pick<ProviderProfile, 'baseUrl' | 'apiKey' | 'protocol' | 'modelId'> & { kind?: ProviderProfile['kind'] }) | null,
+  legacyHeaders: Record<string, string> = {},
+): ModelConnection {
   const headers = profile ? providerHeadersFor(profile) : legacyHeaders
   return {
     client: new LumenClient('', { headers: () => headers }),
-    manualModel: profile?.modelId ? manualModelOption(profile.modelId, profile.protocol ?? 'auto') : undefined,
+    manualModel: profile?.kind !== 'antigravity-acp' && profile?.modelId
+      ? manualModelOption(profile.modelId, profile.protocol ?? 'auto')
+      : undefined,
   }
 }
 
@@ -105,6 +118,7 @@ interface LumenContextValue {
 
   providers: ProviderProfile[]
   activeProvider: ProviderProfile | null
+  acpAvailable: boolean
   selectProvider: (id: string) => void
   saveProvider: (profile: ProviderProfile) => void
   removeProvider: (id: string) => void
@@ -202,6 +216,104 @@ function modelContent(message: Message): string {
   return `我选中的上一条回答片段：\n${message.quote}\n\n我的追问：\n${message.content}`
 }
 
+function collectPriorSources(messages: Message[]): ResearchSource[] {
+  const byUrl = new Map<string, ResearchSource>()
+  for (const message of messages) {
+    if (message.role !== 'assistant' || !message.sources?.length) continue
+    for (const source of message.sources) {
+      if (!source?.url) continue
+      const existing = byUrl.get(source.url)
+      if (!existing || existing.status === 'searched' || source.status === 'fetched_full') {
+        byUrl.set(source.url, source)
+      }
+    }
+  }
+  return [...byUrl.values()].slice(-16)
+}
+
+function describeToolStart(call: { tool: string; query?: string; url?: string }): string {
+  if (call.tool === 'web_search') return call.query ? `正在搜索「${call.query}」` : '正在联网搜索…'
+  if (call.tool === 'academic_search') return call.query ? `正在检索学术文献「${call.query}」` : '正在检索学术文献…'
+  if (call.tool === 'web_fetch') {
+    if (call.url) {
+      try {
+        const host = new URL(call.url).hostname.replace(/^www\./, '')
+        return `正在阅读 ${host}`
+      } catch {
+        return '正在读取网页正文…'
+      }
+    }
+    return '正在读取网页正文…'
+  }
+  return `正在调用 ${call.tool}…`
+}
+
+function researchEventToSteps(event: Extract<ChatEvent, { type: 'research' }>): ResearchStep[] {
+  if (event.phase === 'start' && Array.isArray(event.calls)) {
+    return event.calls.map(call => ({
+      round: event.round,
+      phase: 'start' as const,
+      tool: call.tool,
+      label: describeToolStart(call),
+      query: call.query,
+      url: call.url,
+    }))
+  }
+  if (event.phase === 'done' && Array.isArray(event.results)) {
+    return event.results.map(result => ({
+      round: event.round,
+      phase: 'done' as const,
+      tool: result.tool,
+      label: result.label || (result.ok ? `已完成 ${result.tool}` : `${result.tool} 未成功`),
+      url: result.url,
+      ok: result.ok,
+      count: result.count,
+    }))
+  }
+  return []
+}
+
+/**
+ * Coalesce streaming updates to animation frames (~20 Hz) so text commits align
+ * with display vsync and ResizeObserver scroll pinning, avoiding mid-frame jitter.
+ */
+function createRafBatcher(onFlush: () => void, intervalMs = 48) {
+  let rafId: number | undefined
+  let timerId: number | undefined
+  let lastAt = 0
+  function cancel() {
+    if (rafId !== undefined) {
+      window.cancelAnimationFrame(rafId)
+      rafId = undefined
+    }
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId)
+      timerId = undefined
+    }
+  }
+  function flush() {
+    cancel()
+    lastAt = performance.now()
+    onFlush()
+  }
+  function schedule() {
+    if (rafId !== undefined || timerId !== undefined) return
+    const elapsed = lastAt === 0 ? intervalMs : performance.now() - lastAt
+    if (elapsed >= intervalMs) {
+      if (document.hidden) timerId = window.setTimeout(flush, 0)
+      else rafId = window.requestAnimationFrame(() => { rafId = undefined; flush() })
+    } else {
+      const delay = Math.max(8, intervalMs - elapsed)
+      timerId = window.setTimeout(() => {
+        timerId = undefined
+        if (document.hidden) flush()
+        else rafId = window.requestAnimationFrame(() => { rafId = undefined; flush() })
+      }, delay)
+    }
+  }
+  return { schedule, flush, cancel }
+}
+
 export function LumenProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<Status>('checking')
   const [sessionAttempt, setSessionAttempt] = useState(0)
@@ -223,6 +335,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     migrateLegacyProvider(loadProviders(), loadSettings()).profiles)
   const [activeProviderId, setActiveProviderId] = useState<string | null>(() =>
     migrateLegacyProvider(loadProviders(), loadSettings()).activeId)
+  const [acpAvailable, setAcpAvailable] = useState(false)
   const [metrics, setMetrics] = useState<RequestMetrics[]>(loadMetrics)
 
 
@@ -241,7 +354,11 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   const durableObserver = useRef<{ id: string; conversationId: string; client: LumenClient } | null>(null)
   const attemptedResume = useRef(new Set<string>())
   const [resumeTick, setResumeTick] = useState(0)
-  const streamCheckpoint = useRef<{ id: string; read: () => { text: string; reasoning: string }; previous?: Message } | null>(null)
+  const streamCheckpoint = useRef<{
+    id: string
+    read: () => { text: string; reasoning: string; sources: ResearchSource[]; researchSteps: ResearchStep[] }
+    previous?: Message
+  } | null>(null)
   const bookNotes = useRef<{ key: string; notes: NoteCache; forceBatches: boolean; stats: { hits: number; misses: number } } | null>(null)
 
   const activeProvider = useMemo(
@@ -252,6 +369,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   activeProviderRef.current = activeProvider
 
   const providerId = activeProvider?.id
+  const providerKind = activeProvider?.kind
   const providerBase = activeProvider?.baseUrl
   const providerKey = activeProvider?.apiKey
   const providerProtocol = activeProvider?.protocol
@@ -260,11 +378,16 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   const legacyKey = activeProvider ? '' : settings.apiKey
   const connection = useMemo(
     () => modelConnection(
-      providerId ? { baseUrl: providerBase ?? '', apiKey: providerKey ?? '',
-        protocol: providerProtocol, modelId: providerModel } : null,
+      providerId ? {
+        kind: providerKind,
+        baseUrl: providerBase ?? '',
+        apiKey: providerKey ?? '',
+        protocol: providerProtocol,
+        modelId: providerModel,
+      } : null,
       providerHeaders({ apiBaseUrl: legacyBase, apiKey: legacyKey }),
     ),
-    [providerId, providerBase, providerKey, providerProtocol, providerModel, legacyBase, legacyKey],
+    [providerId, providerKind, providerBase, providerKey, providerProtocol, providerModel, legacyBase, legacyKey],
   )
   const models = catalog?.connection === connection ? catalog.models : emptyCatalog
   const modelStatus = catalog?.connection === connection ? catalog.status : pendingCatalog
@@ -314,6 +437,18 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   }, [client, sessionAttempt])
 
   useEffect(() => {
+    if (status !== 'authenticated') {
+      setAcpAvailable(false)
+      return
+    }
+    let cancelled = false
+    client.health()
+      .then(info => { if (!cancelled) setAcpAvailable(Boolean(info?.acpAvailable)) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [client, status])
+
+  useEffect(() => {
     if (status !== 'authenticated') return
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
@@ -352,51 +487,83 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     attemptedResume.current.add(id)
     const controller = new AbortController()
     abortRef.current = controller
-    durableObserver.current = { id, conversationId:c.id,client:connection.client }
+    durableObserver.current = { id, conversationId: c.id, client: connection.client }
     setError(null); setStreamingId(c.id); setStreaming(true)
     // Absolute replay from zero, never append to locally checkpointed partials.
-    const prefix = m.content.slice(0,Math.max(0,m.durablePrefixChars ?? 0))
-    startStream(m.id,prefix)
-    let text = '', reasoning = '', frame: number | undefined
-    const flush = () => {
-      window.clearTimeout(frame);frame=undefined
-      if(text)pushStreamText(m.id,text)
-      if(reasoning)pushStreamReasoning(m.id,reasoning)
-      text='';reasoning=''
-    }
-    const continuation=prefix ? continuationWriter(prefix,chunk=>{text+=chunk}):undefined
-    const finish = (complete:boolean, retain:boolean) => {
+    const prefix = m.content.slice(0, Math.max(0, m.durablePrefixChars ?? 0))
+    startStream(m.id, prefix, m.reasoning ?? '', m.sources ?? [], m.researchSteps ?? [])
+    let text = '', reasoning = ''
+    const batcher = createRafBatcher(() => {
+      if (text) pushStreamText(m.id, text)
+      if (reasoning) pushStreamReasoning(m.id, reasoning)
+      text = ''; reasoning = ''
+    })
+    const continuation = prefix ? continuationWriter(prefix, chunk => { text += chunk }) : undefined
+    const finish = (complete: boolean, retain: boolean, truncated = false) => {
       continuation?.finish()
-      flush()
+      batcher.flush()
       const snap = endStream(m.id)
-      if(complete && snap && m.durableCueNonce) {
-        const user=c.messages.at(-2)
-        if(user?.role==='user'){
-          const extracted=parseMemoryCue(snap.text,m.durableCueNonce,user.content)
-          snap.text=extracted.text
-          if(extracted.seed && suggestionsEnabled())publishCue(m.id,{...extracted.seed,source:{conversationId:c.id,messageId:user.id,at:user.createdAt}})
+      if (complete && snap && m.durableCueNonce) {
+        const user = c.messages.at(-2)
+        if (user?.role === 'user') {
+          const extracted = parseMemoryCue(snap.text, m.durableCueNonce, user.content)
+          snap.text = extracted.text
+          if (extracted.seed && suggestionsEnabled()) publishCue(m.id, { ...extracted.seed, source: { conversationId: c.id, messageId: user.id, at: user.createdAt } })
         }
       }
-      setConversations(items=>items.map(item=>item.id!==c.id ? item : { ...item,
-        messages:item.messages.map(old=>old.id!==m.id ? old : !complete&&!retain&&old.durableOriginal ? old.durableOriginal : { ...old, content:snap?.text||old.content, durableOriginal:retain?old.durableOriginal:undefined, durableCueNonce:retain?old.durableCueNonce:undefined,
-          reasoning:snap?.reasoning||old.reasoning, incomplete:!complete, durablePrefixChars:retain ? old.durablePrefixChars:undefined, durableRunId:retain ? id:undefined }) }))
+      setConversations(items => items.map(item => item.id !== c.id ? item : {
+        ...item,
+        messages: item.messages.map(old => old.id !== m.id ? old : !complete && !retain && old.durableOriginal ? old.durableOriginal : {
+          ...old,
+          content: snap?.text || old.content,
+          reasoning: snap?.reasoning || old.reasoning,
+          sources: snap?.sources.length ? snap.sources : old.sources,
+          researchSteps: snap?.researchSteps.length ? snap.researchSteps : old.researchSteps,
+          durableOriginal: retain ? old.durableOriginal : undefined,
+          durableCueNonce: retain ? old.durableCueNonce : undefined,
+          incomplete: !complete,
+          truncated: !complete && truncated,
+          durablePrefixChars: retain ? old.durablePrefixChars : undefined,
+          durableRunId: retain ? id : undefined,
+        }),
+      }))
     }
-    void connection.client.resumeRun(id,e=>{
-      if(e.type==='text') {if(continuation)continuation.push(e.text);else text+=e.text}
-      else if(e.type==='reasoning')reasoning+=e.text
-      if(frame===undefined)frame=window.setTimeout(flush,75)
-    },controller.signal).then(()=>{
-      flush()
-      if(!readStream(m.id).text.trim())throw new Error('服务器没有可恢复的回答正文。')
-      finish(true,false)
-    },failure=>{
-      const retain=!controller.signal.aborted && !terminalFailure(failure)
-      finish(false,retain)
-      if(!controller.signal.aborted)setError({id:c.id,message:retain?'暂时未能读取服务器中的回答，可重试恢复。不会重新生成或重复扣费。':'原生成已结束或不可用。已保留本机内容；可以手动重新提问。'})
-    }).catch(()=>{finish(false,false);setError({id:c.id,message:'服务器未返回完整正文。'})}).finally(()=>{
-      durableObserver.current=null;abortRef.current=null;setStreaming(false);setStreamingId(null)
+    void connection.client.resumeRun(id, e => {
+      if (e.type === 'text') {
+        if (continuation) continuation.push(e.text)
+        else text += e.text
+        batcher.schedule()
+      } else if (e.type === 'reasoning') {
+        reasoning += e.text
+        batcher.schedule()
+      } else if (e.type === 'research') {
+        pushStreamResearchSteps(m.id, researchEventToSteps(e))
+      } else if (e.type === 'sources') {
+        setStreamSources(m.id, e.sources)
+      }
+    }, controller.signal).then(() => {
+      batcher.flush()
+      if (!readStream(m.id).text.trim()) throw new Error('服务器没有可恢复的回答正文。')
+      finish(true, false)
+    }, failure => {
+      const truncated = failure instanceof ApiError && failure.code === 'output_limit'
+      const retain = !controller.signal.aborted && !terminalFailure(failure) && !truncated
+      finish(false, retain, truncated)
+      if (!controller.signal.aborted) {
+        setError({
+          id: c.id,
+          message: truncated
+            ? '已达到模型本次输出上限。已保留已生成内容，可点击继续生成。'
+            : retain
+              ? '暂时未能读取服务器中的回答，可重试恢复。不会重新生成或重复扣费。'
+              : '原生成已结束或不可用。已保留本机内容；可以手动重新提问。',
+        })
+      }
+    }).catch(() => { finish(false, false); setError({ id: c.id, message: '服务器未返回完整正文。' }) }).finally(() => {
+      batcher.cancel()
+      durableObserver.current = null; abortRef.current = null; setStreaming(false); setStreamingId(null)
     })
-  },[conversations,connection,historyReady,modelStatus.state,status,providerScope,resumeTick])
+  }, [conversations, connection, historyReady, modelStatus.state, status, providerScope, resumeTick])
 
   /* -------------------------------------------------------------- persist */
 
@@ -416,20 +583,36 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     let lastHistory: Conversation[] | undefined
     let lastText = ''
     let lastReasoning = ''
+    let lastSources: ResearchSource[] | undefined
+    let lastSteps: ResearchStep[] | undefined
     function checkpoint() {
       const active = streamCheckpoint.current
       if (!active) return
-      const { text, reasoning } = active.read()
-      if (lastHistory === conversationsRef.current && text === lastText && reasoning === lastReasoning) return
+      const { text, reasoning, sources, researchSteps } = active.read()
+      if (
+        lastHistory === conversationsRef.current
+        && text === lastText
+        && reasoning === lastReasoning
+        && sources === lastSources
+        && researchSteps === lastSteps
+      ) return
       lastHistory = conversationsRef.current
       lastText = text
       lastReasoning = reasoning
+      lastSources = sources
+      lastSteps = researchSteps
       const history = lastHistory.map(conversation => {
         if (!conversation.messages.some(message => message.id === active.id)) return conversation
         return {
           ...conversation,
           messages: conversation.messages.map(message => message.id !== active.id ? message
-            : active.previous ?? { ...message, content: text || message.content, reasoning: reasoning || message.reasoning }),
+            : active.previous ?? {
+                ...message,
+                content: text || message.content,
+                reasoning: reasoning || message.reasoning,
+                sources: sources.length ? sources : message.sources,
+                researchSteps: researchSteps.length ? researchSteps : message.researchSteps,
+              }),
         }
       })
       persistHistory(history)
@@ -665,7 +848,16 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       const currentSettings = settingsRef.current
       const profile = activeProviderRef.current
       const readingEffort = selectedModel?.reasoningOptions.find(option => option === 'none')
-      const requestedOutput = resolveOutputLimit(selectedModel, currentSettings.outputTokenLimit)
+      const savedEffortForLimit = currentSettings.reasoningByModel?.[selectedId]
+      const activeEffortForLimit = selectedModel?.reasoningOptions.find(option => option === savedEffortForLimit)
+      const reasoningActive = Boolean(
+        activeEffortForLimit !== 'none' && (
+          activeEffortForLimit
+          || selectedModel?.reasoningOptions.some(level => level !== 'none')
+          || /deepseek|ling|qwen|kimi|glm|minimax|claude|gemini|gpt-5|gpt-6|o1|o3|o4|r1|thinking|reason/i.test(selectedId)
+        ),
+      )
+      const requestedOutput = resolveOutputLimit(selectedModel, currentSettings.outputTokenLimit, reasoningActive)
       const requestClient = connection.client
       const durable = requestClient.supportsDurableRuns
       if (durable && conversation.book) {
@@ -709,23 +901,34 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       // A fresh logical inference gets a fresh run id, even if the bubble is reused.
       const runId = durable ? newId() : undefined
       const answerId = answer.id
-      const original = previousAnswer && !previousAnswer.incomplete && !continuing ? { id:previousAnswer.id, role:previousAnswer.role, content:previousAnswer.content, reasoning:previousAnswer.reasoning, createdAt:previousAnswer.createdAt, blocks:previousAnswer.blocks } : undefined
-      const durableAnswer = runId ? { ...answer, durableRunId: runId, durableOriginal:original, durableCueNonce:cueNonce, durablePrefixChars: continuing ? answer.content.length : undefined } : answer
+      const original = previousAnswer && !previousAnswer.incomplete && !continuing
+        ? {
+            id: previousAnswer.id,
+            role: previousAnswer.role,
+            content: previousAnswer.content,
+            reasoning: previousAnswer.reasoning,
+            sources: previousAnswer.sources,
+            researchSteps: previousAnswer.researchSteps,
+            createdAt: previousAnswer.createdAt,
+            blocks: previousAnswer.blocks,
+          }
+        : undefined
+      const durableAnswer = runId ? { ...answer, durableRunId: runId, durableOriginal: original, durableCueNonce: cueNonce, durablePrefixChars: continuing ? answer.content.length : undefined } : answer
       if (runId) {
         attemptedResume.current.add(runId)
         durableObserver.current = { id: runId, conversationId, client: requestClient }
       }
       const workingHistory = conversationsRef.current.map(item =>
-          item.id === conversationId
-            ? {
-                ...item,
-                model: selectedId,
-                modelProviderId: providerScope,
-                messages: [...item.messages.filter(message => message.id !== replaceId), durableAnswer],
-                updatedAt: Date.now(),
-              }
-            : item,
-        )
+        item.id === conversationId
+          ? {
+              ...item,
+              model: selectedId,
+              modelProviderId: providerScope,
+              messages: [...item.messages.filter(message => message.id !== replaceId), durableAnswer],
+              updatedAt: Date.now(),
+            }
+          : item,
+      )
       conversationsRef.current = workingHistory
       setConversations(workingHistory)
 
@@ -735,7 +938,13 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       let failedRequestId: string | undefined
       // The answer text streams into an external store; the conversation is
       // updated once, when the request ends.
-      startStream(answerId, continuing ? answer.content : '', continuing ? answer.reasoning : '')
+      startStream(
+        answerId,
+        continuing ? answer.content : '',
+        continuing ? (answer.reasoning ?? '') : '',
+        continuing ? (answer.sources ?? []) : [],
+        continuing ? (answer.researchSteps ?? []) : [],
+      )
       streamCheckpoint.current = {
         id: answerId,
         read: () => readStream(answerId),
@@ -747,31 +956,17 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         const subStartedAt = Date.now()
         let output = ''
         let reasoning = ''
-        let flushTimer: number | undefined
-        let lastFlushAt = 0
-        function flush() {
-          window.clearTimeout(flushTimer)
-          flushTimer = undefined
-          lastFlushAt = performance.now()
+        const batcher = createRafBatcher(() => {
           if (output) pushStreamText(answerId, output)
           if (reasoning) pushStreamReasoning(answerId, reasoning)
           output = ''
           reasoning = ''
-        }
-        function scheduleFlush() {
-          if (flushTimer !== undefined) return
-          // Re-rendering a growing answer costs far more than a frame, so
-          // chunks are coalesced into ~11 updates per second instead of one
-          // per animation frame. The first batch goes out immediately so the
-          // answer does not appear to stall.
-          const gap = lastFlushAt === 0 ? 0 : Math.max(0, 90 - (performance.now() - lastFlushAt))
-          flushTimer = window.setTimeout(flush, gap)
-        }
+        })
         function appendText(text: string) {
           output += text
           if (streamAnswer) {
             receivedAnswer ||= Boolean(text.trim())
-            scheduleFlush()
+            batcher.schedule()
           }
         }
         const continuation = streamAnswer && continuing ? continuationWriter(answer.content, appendText) : undefined
@@ -790,7 +985,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
               const input = event.input
               const outputTokens = event.output
               const total = event.total ?? (input !== undefined && outputTokens !== undefined ? input + outputTokens : undefined)
-              if (input !== undefined && outputTokens !== undefined && total !== undefined) report = {input,output:outputTokens,total}
+              if (input !== undefined && outputTokens !== undefined && total !== undefined) report = { input, output: outputTokens, total }
               const extra = event as {
                 cacheReadInput?: number; cacheWriteInput?: number; reasoningOutput?: number; source?: string
               }
@@ -813,13 +1008,19 @@ export function LumenProvider({ children }: { children: ReactNode }) {
               else appendText(event.text)
             } else if (streamAnswer && event.type === 'reasoning') {
               reasoning += event.text
-              scheduleFlush()
+              batcher.schedule()
+            } else if (streamAnswer && event.type === 'research') {
+              setReadingProgress(null)
+              pushStreamResearchSteps(answerId, researchEventToSteps(event))
+            } else if (streamAnswer && event.type === 'sources') {
+              setStreamSources(answerId, event.sources)
             }
           }, signal)
           return output
         } finally {
           continuation?.finish()
-          if (streamAnswer) flush()
+          if (streamAnswer) batcher.flush()
+          else batcher.cancel()
           if (!report) unreportedSubrequests += 1
           else if (Date.now() - subStartedAt < 0) unreportedSubrequests += 1
           setUsage(recordUsage(report))
@@ -830,6 +1031,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         if (runId) await saveConversations(workingHistory) // persist the recovery handle before dispatch
         const transcript = conversation.messages
           .filter(item => item.id !== replaceId && !item.incomplete && item.content.trim())
+        const priorSources = !conversation.book ? collectPriorSources(transcript) : []
         // A compaction only changes what is *sent*: the transcript on screen and
         // in storage keeps every message.
         const compacted = await usableSnapshot(
@@ -862,8 +1064,10 @@ export function LumenProvider({ children }: { children: ReactNode }) {
                 messages,
                 reply_profile: 'knowledge-v1',
                 system,
+                ...(!conversation.book ? { web_tools: true } : {}),
+                ...(priorSources.length ? { prior_sources: priorSources } : {}),
                 ...(personalContext ? { personal_context: personalContext } : {}),
-                ...(cueNonce ? { memory_cue:cueNonce } : {}),
+                ...(cueNonce ? { memory_cue: cueNonce } : {}),
                 ...(uiMode !== 'text-only' ? { generative_ui_mode: uiMode } : {}),
                 max_tokens: maxOutput,
               }, controller.signal, true)
@@ -968,7 +1172,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         const final = endStream(answerId)
         if (final && cueNonce) {
           const extracted = parseMemoryCue(final.text, cueNonce, user.content)
-          if (extracted.seed && suggestionsEnabled()) publishCue(answerId, { ...extracted.seed, source:{conversationId, messageId:user.id, at:user.createdAt} })
+          if (extracted.seed && suggestionsEnabled()) publishCue(answerId, { ...extracted.seed, source: { conversationId, messageId: user.id, at: user.createdAt } })
           final.text = extracted.text
         }
         setConversations(current => current.map(item => item.id !== conversationId ? item : {
@@ -978,10 +1182,14 @@ export function LumenProvider({ children }: { children: ReactNode }) {
                 ...message,
                 content: final?.text ?? message.content,
                 reasoning: final?.reasoning || message.reasoning,
+                sources: final?.sources.length ? final.sources : message.sources,
+                researchSteps: final?.researchSteps.length ? final.researchSteps : message.researchSteps,
                 incomplete: false,
+                truncated: false,
                 durableRunId: undefined,
                 durablePrefixChars: undefined,
-                durableCueNonce:undefined, durableOriginal:undefined,
+                durableCueNonce: undefined,
+                durableOriginal: undefined,
               }
             : message),
         }))
@@ -991,16 +1199,18 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         failedRequestId = cause instanceof ApiError ? cause.requestId : undefined
         if (cause instanceof ApiError && cause.status === 401) setStatus('unauthenticated')
         if (!controller.signal.aborted) {
-          setError({ id: conversationId, message:
-            (failure instanceof Error
-              ? failure.message
-              : '请求失败。') + (!runId && previousAnswer && !previousAnswer.incomplete
-              ? ' 已保留上一次的完整回答。'
-              : receivedAnswer || continuing ? ' 已保留已生成的正文。' : ''),
+          setError({
+            id: conversationId,
+            message:
+              (failure instanceof Error
+                ? failure.message
+                : '请求失败。') + (!runId && previousAnswer && !previousAnswer.incomplete
+                ? ' 已保留上一次的完整回答。'
+                : receivedAnswer || continuing ? ' 已保留已生成的正文。' : ''),
           })
         }
         const partial = endStream(answerId)
-        const keepHandle = Boolean(runId && !controller.signal.aborted && !terminalFailure(cause))
+        const keepHandle = Boolean(runId && !controller.signal.aborted && !terminalFailure(cause) && failureCode !== 'output_limit')
         setConversations(current => current.map(item => item.id !== conversationId ? item : {
           ...item,
           messages: !keepHandle && previousAnswer && !continuing && (!previousAnswer.incomplete || !receivedAnswer)
@@ -1011,9 +1221,13 @@ export function LumenProvider({ children }: { children: ReactNode }) {
                   ? {
                       ...message,
                       durableRunId: keepHandle ? runId : undefined,
-                      durableOriginal: keepHandle ? original : undefined, durableCueNonce:keepHandle ? cueNonce : undefined,
+                      durableOriginal: keepHandle ? original : undefined,
+                      durableCueNonce: keepHandle ? cueNonce : undefined,
                       content: partial?.text ?? message.content,
                       reasoning: partial?.reasoning || message.reasoning,
+                      sources: partial?.sources.length ? partial.sources : message.sources,
+                      researchSteps: partial?.researchSteps.length ? partial.researchSteps : message.researchSteps,
+                      truncated: failureCode === 'output_limit',
                     }
                   : message),
         }))
@@ -1271,6 +1485,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     resetSettings,
     providers,
     activeProvider,
+    acpAvailable,
     selectProvider,
     saveProvider,
     removeProvider,

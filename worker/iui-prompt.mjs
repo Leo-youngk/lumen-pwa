@@ -65,10 +65,10 @@ export const IUI_PROMPT_EXAMPLES = {
 
 // Keep fixture examples above for regression tests. Never inject three prebuilt layouts
 // into every ordinary answer: choose a representation by what the reader can test.
-const ROUTING_AUTO = '意图路由（auto）：先回答真正的问题。如果改变一个假设、视角、边界条件或变量，会让读者得到文字难以提供的发现，可以插入就地实验。任何领域都可以；无需实验时用自然的文字。不要为了丰富而画图。'
-const ROUTING_VISUAL_FIRST = '意图路由（visual-first）：优先想象一次有意义的操作及其可观察的后果；若互动并不带来额外理解，仍使用自然文字。不要以领域或关键词决定形式。'
+const ROUTING_AUTO = '意图路由（auto）：先用充分、清晰的文字把问题本身讲透。如果改变一个假设、视角、边界条件或变量，会让读者得到文字难以提供的发现，可以插入就地实验来加深理解——互动是深化理解的手段，而不是为了缩短文字解释或替代推导。无需实验时用自然文字，不要为了丰富而画图。'
+const ROUTING_VISUAL_FIRST = '意图路由（visual-first）：优先构思一次有意义的操作及其可观察后果，同时保留充分的正文推导与解释；若互动并不带来额外理解，仍使用自然文字。不要以领域或关键词决定形式。'
 const GUIDE = [
-  '正文用 Markdown。仅交互放在独立的顶层 ```iui 围栏；围栏外也要说清重要结论。用一项假设变化引出观察，而非一排卡片。教学模型写明变量、单位、边界与简化；价值判断不是数值评分。',
+  '正文用 Markdown，重要推理、推导和结论必须在围栏外说清。仅交互放在独立的顶层 ```iui 围栏。用一项假设变化引出观察，而非一排卡片。教学模型写明变量、单位、边界与简化；价值判断不是数值评分。',
   '块内纯本地：<state x={2} stage="before" /> 声明；<derive y={x ** 2} /> 联动；{#if cond}…{:else}…{/if} 和 {#each rows.slice(0, 12) as row}…{/each}。一个状态可驱动不同图形、文字、按钮和计算结果。',
   '组合 <box> <row wrap> <grid columns={2}> <text> <title>，或 <svg viewBox="0 0 240 100" aria-label="示意图"><circle cx={x} cy={50} r={5} fill="currentColor" /></svg>。可用 path/g/line/rect/text、Math.sin/cos/PI、min/max/abs/round。所有控件有文字或 aria-label，不硬编码屏宽。',
   '滑块：<Slider min={0} max={10} step={1} bind:value={x}><SliderControl><SliderTrack><SliderIndicator /><SliderThumb aria-label="参数" /></SliderTrack></SliderControl></Slider>。动画：<state t={0} /><PhaseControl label="演示进度" bind:value={t} />，t 从 0 到 1，绑定几何或解释，用户手动拖动或播放。',

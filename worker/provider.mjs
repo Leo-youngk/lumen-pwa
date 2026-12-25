@@ -64,7 +64,11 @@ export function providerReasoningParams(endpoint, effort, maxTokens) {
   if (endpoint === '/messages') {
     if (effort === 'none') return { thinking: { type: 'disabled' } }
     if (effort === 'on') {
-      return maxTokens > 1024 ? { thinking: { type: 'enabled', budget_tokens: 1024 } } : {}
+      if (maxTokens <= 1024) return {}
+      const budget = maxTokens <= 4096
+        ? 1024
+        : Math.min(12288, Math.max(2048, Math.floor(maxTokens * 0.4)))
+      return { thinking: { type: 'enabled', budget_tokens: budget } }
     }
     return { output_config: { effort } }
   }

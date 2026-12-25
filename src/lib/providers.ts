@@ -40,7 +40,7 @@ export interface ProviderProfile {
   apiKey: string
   protocol?: ProviderProtocol
   modelId?: string
-  kind: 'opencode-go' | 'custom'
+  kind: 'opencode-go' | 'custom' | 'antigravity-acp'
   updatedAt: number
   enabled: boolean
   /** Result of the last real model-list probe; never invented. */
@@ -81,7 +81,7 @@ export function isProviderProfile(value: unknown): value is ProviderProfile {
     && typeof item.name === 'string'
     && typeof item.baseUrl === 'string'
     && typeof item.apiKey === 'string'
-    && (item.kind === 'opencode-go' || item.kind === 'custom')
+    && (item.kind === 'opencode-go' || item.kind === 'custom' || item.kind === 'antigravity-acp')
 }
 
 export function loadProviders(): ProviderProfile[] {
@@ -142,7 +142,12 @@ export function migrateLegacyProvider(
   return { profiles: [profile], activeId: profile.id }
 }
 
-export function providerHeadersFor(profile: Pick<ProviderProfile, 'baseUrl' | 'apiKey' | 'protocol'> | null): Record<string, string> {
+export function providerHeadersFor(
+  profile: (Pick<ProviderProfile, 'baseUrl' | 'apiKey' | 'protocol'> & { kind?: ProviderProfile['kind'] }) | null,
+): Record<string, string> {
+  if (profile?.kind === 'antigravity-acp') {
+    return { 'X-Lumen-Runtime': 'antigravity' }
+  }
   const headers: Record<string, string> = {}
   if (profile?.apiKey.trim()) headers['X-Api-Key'] = profile.apiKey.trim()
   const baseUrl = profile ? providerEndpoint(profile.baseUrl, profile.protocol) : ''
@@ -158,7 +163,8 @@ export function maskKey(key: string): string {
   return `${key.slice(0, 4)}···${key.slice(-4)}`
 }
 
-export function describeBaseUrl(baseUrl: string): string {
+export function describeBaseUrl(baseUrl: string, kind?: ProviderProfile['kind']): string {
+  if (kind === 'antigravity-acp') return 'Antigravity 官方 ACP'
   if (!baseUrl.trim()) return 'OpenCode Go 默认端点'
   try {
     const url = new URL(baseUrl)

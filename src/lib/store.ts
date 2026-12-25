@@ -79,6 +79,8 @@ export interface Chapter {
   source?: string
 }
 
+import type { ResearchSource, ResearchStep } from './api'
+
 export interface Message {
   id: string
   role: 'user' | 'assistant'
@@ -89,8 +91,11 @@ export interface Message {
   durableRunId?: string
   durableCueNonce?: string
   // Only while replacing a completed reply. Never included in model payloads.
-  durableOriginal?: Pick<Message,'id'|'role'|'content'|'reasoning'|'createdAt'|'blocks'>
+  durableOriginal?: Pick<Message,'id'|'role'|'content'|'reasoning'|'createdAt'|'blocks'|'sources'|'researchSteps'>
   incomplete?: boolean
+  truncated?: boolean
+  sources?: ResearchSource[]
+  researchSteps?: ResearchStep[]
   createdAt: number
   requestId?: string
   blocks?: AnswerBlock[]

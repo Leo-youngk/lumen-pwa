@@ -363,12 +363,88 @@
   /* iOS momentum scrolling inside panes, but never a visible bar. */
   .scroll-pane {
     overflow-y: auto;
+    overflow-anchor: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
   }
 
   .scroll-pane::-webkit-scrollbar {
     display: none;
+  }
+
+  /* Isolate settled messages so live streaming reflows never disturb older turns. */
+  .lumen-message-item {
+    contain: layout style;
+  }
+
+  /* Quiet native <details> disclosures for web research activity & citations. */
+  .lumen-disclosure {
+    font-size: 13px;
+    color: var(--color-quiet);
+    interpolate-size: allow-keywords;
+  }
+
+  .lumen-disclosure__summary {
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    cursor: pointer;
+    padding: 3px 0;
+    user-select: none;
+    color: var(--color-quiet);
+    transition: opacity 140ms;
+  }
+
+  .lumen-disclosure__summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .lumen-disclosure__summary::after {
+    content: '';
+    width: 5px;
+    height: 5px;
+    flex-shrink: 0;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(-45deg);
+    opacity: 0.65;
+    transition: transform 180ms ease;
+  }
+
+  .lumen-disclosure[open] > .lumen-disclosure__summary::after {
+    transform: rotate(45deg);
+  }
+
+  .lumen-disclosure__summary:active {
+    opacity: 0.55;
+  }
+
+  .lumen-disclosure__body {
+    margin: 6px 0 0;
+    padding: 4px 0 6px 12px;
+    list-style: none;
+    border-left: 1.5px solid var(--separator-strong);
+  }
+
+  .lumen-disclosure::details-content {
+    overflow: clip;
+    contain: layout;
+  }
+
+  .lumen-disclosure:not([open])::details-content {
+    block-size: 0;
+  }
+
+  .lumen-disclosure[open]::details-content {
+    block-size: auto;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .lumen-disclosure::details-content {
+      transition: block-size 200ms ease, content-visibility 200ms ease allow-discrete;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {

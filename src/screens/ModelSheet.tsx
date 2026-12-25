@@ -20,7 +20,14 @@ export function ModelSheet({ open, onClose }: { open: boolean; onClose: () => vo
   const outputPresets = outputPresetsFor(selected)
   // The value shown on the auto option must be what auto would actually pick,
   // not what the current number happens to be.
-  const autoOutput = resolveOutputLimit(selected, 'auto')
+  const reasoningActive = Boolean(
+    selectedEffort !== 'none' && (
+      selectedEffort
+      || selected?.reasoningOptions.some(level => level !== 'none')
+      || (selected && /deepseek|ling|qwen|kimi|glm|minimax|claude|gemini|gpt-5|gpt-6|o1|o3|o4|r1|thinking|reason/i.test(selected.id))
+    ),
+  )
+  const autoOutput = resolveOutputLimit(selected, 'auto', reasoningActive)
   // A value saved under a different model may not be one of this model's steps;
   // keep it selectable instead of letting the select fall back to "auto" and
   // silently change the setting.

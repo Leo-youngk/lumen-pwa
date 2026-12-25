@@ -1,4 +1,4 @@
-import { Suspense, createContext, lazy, memo, useContext, useDeferredValue, useMemo, useState, type ReactNode } from 'react'
+import { Suspense, createContext, lazy, memo, useContext, useMemo, useState, type ReactNode } from 'react'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import remarkCjkFriendly from 'remark-cjk-friendly'
@@ -262,9 +262,7 @@ export const Markdown = memo(function Markdown({
   canSend?: boolean
   onSend?: (text: string) => void
 }) {
-  const deferred = useDeferredValue(source)
-  const text = streaming ? deferred : source
-  const prepared = useMemo(() => preparedMath(text), [text])
+  const prepared = useMemo(() => preparedMath(source), [source])
   const iuiFences = useMemo(() => prepareIuiFences(prepared), [prepared])
   const iuiContext = useMemo<MarkdownIuiContextValue>(() => ({
     conversationId,
@@ -275,8 +273,10 @@ export const Markdown = memo(function Markdown({
     messageStreaming: streaming,
     fencePrefix: iuiFences.prefix,
   }), [conversationId, messageId, theme, canSend, onSend, streaming, iuiFences])
-  // Definitions and references must be available to all paragraphs of the message.
-  const splitBlocks = !/^\s{0,3}\[[^\n\]]+\]:/m.test(prepared)
+  // Keep block-memoized mode across streaming -> completed transitions so Streamdown
+  // never unmounts and remounts settled paragraphs, code blocks, math, or IUI widgets.
+  // Only fall back to static mode for completed messages containing reference link definitions.
+  const hasRefDefs = !streaming && /^\s{0,3}\[[^\n\]]+\]:/m.test(prepared)
   return (
     <div
       className="lumen-prose lumen-prose--chat"
@@ -285,11 +285,12 @@ export const Markdown = memo(function Markdown({
       <MarkdownIuiContext.Provider value={iuiContext}>
         <MathErrorBoundary fallback={source}>
           <Streamdown
-            mode={streaming && splitBlocks ? 'streaming' : 'static'}
+            mode={hasRefDefs ? 'static' : 'streaming'}
             isAnimating={streaming}
-            parseIncompleteMarkdown
+            parseIncompleteMarkdown={streaming}
             normalizeHtmlIndentation={false}
             controls={false}
+            className="space-y-0"
             components={components}
             remarkPlugins={remarkPlugins}
             rehypePlugins={rehypePlugins}

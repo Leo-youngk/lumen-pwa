@@ -24,5 +24,8 @@
       "binding": "CONVERSATIONS",
       "id": "YOUR_CONVERSATIONS_KV_NAMESPACE_ID"
     }
-  ]
+  ],
+  "ai": {
+    "binding": "AI"
+  }
 }

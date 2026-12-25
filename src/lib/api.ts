@@ -50,10 +50,55 @@ interface RawModel {
   type?: string
 }
 
-/** A single streamed event from `/api/chat`. */
+export type SourceAccessStatus =
+  | 'searched'
+  | 'fetched_partial'
+  | 'fetched_full'
+  | 'abstract_only'
+  | 'metadata_only'
+  | 'paywalled'
+  | 'blocked'
+  | 'unavailable'
+
+export interface ResearchSource {
+  id: number
+  url: string
+  domain: string
+  title: string
+  kind?: string
+  status: SourceAccessStatus
+  snippet?: string
+  publishedAt?: string
+  authors?: string
+  doi?: string
+  fetchedChars?: number
+  totalChars?: number
+  extractor?: string
+}
+
+export interface ResearchStep {
+  round: number
+  phase: 'start' | 'done'
+  tool: string
+  label: string
+  query?: string
+  url?: string
+  ok?: boolean
+  count?: number
+}
+
+/** A single streamed event from `/api/chat` or durable `/api/runs/.../events`. */
 export type ChatEvent =
   | { type: 'text'; text: string }
   | { type: 'reasoning'; text: string }
+  | {
+      type: 'research'
+      phase: 'start' | 'done'
+      round: number
+      calls?: Array<{ id?: string; tool: string; query?: string; url?: string }>
+      results?: Array<{ tool: string; ok: boolean; label: string; count?: number; url?: string }>
+    }
+  | { type: 'sources'; sources: ResearchSource[] }
   | { type: 'usage'; input?: number; output?: number; total?: number; cacheReadInput?: number; cacheWriteInput?: number; reasoningOutput?: number; source?: string }
   | { type: 'done' }
   | { type: 'error'; error: string; code?: string; status?: number; retryAfterMs?: number }
@@ -217,7 +262,15 @@ export class LumenClient {
       })
   }
 
-  async health(): Promise<{ ok: boolean; provider: string; model: string | null; quota?: number | null }> {
+  async health(): Promise<{
+    ok: boolean
+    provider: string
+    model: string | null
+    quota?: number | null
+    runtime?: string
+    webTools?: boolean
+    acpAvailable?: boolean
+  }> {
     const response = await this.request('/api/health')
     if (!response.ok) throw new ApiError('服务状态不可用。', response.status)
     return response.json()

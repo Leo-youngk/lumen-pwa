@@ -32,7 +32,7 @@ export function AnswerOutline({ source, messageId }: { source: string; messageId
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="mb-1 -ml-1.5 inline-flex min-h-9 items-center gap-1 rounded-full px-2 text-[12.5px] text-quiet active:bg-(--separator)"
+        className="inline-flex min-h-9 items-center gap-1 rounded-full px-2 text-[13px] text-quiet active:bg-(--separator)"
       >
         目录 · {headings.length} 节
       </button>
