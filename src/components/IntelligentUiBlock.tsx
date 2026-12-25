@@ -2,6 +2,7 @@ import {
   Component,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ErrorInfo,
@@ -9,6 +10,8 @@ import {
 } from 'react'
 import '@open-intelligent-ui/react/styles.css'
 import '@/styles/iui.css'
+import { LUMEN_IUI_COMPONENTS } from './PhaseControl'
+import { iuiProfileIssue } from '@/lib/iuiProfile'
 import { IntelligentUI } from '@open-intelligent-ui/react'
 import type { SurfaceAction } from '@open-intelligent-ui/core'
 import type { CheckResult } from '@open-intelligent-ui/core/check'
@@ -17,7 +20,6 @@ import { iuiSchemeForTheme, lumenIuiDesign } from '@/lib/iuiTheme'
 import {
   formatSendAction,
   isSafeExternalUrl,
-  iuiLocalStorage,
   readIuiState,
   writeIuiState,
 } from '@/lib/iuiStorage'
@@ -139,6 +141,35 @@ export function IntelligentUiBlock({
   onSend,
 }: IntelligentUiBlockProps) {
   const activeTheme = useActiveTheme(theme)
+  const blocked = useMemo(() => iuiProfileIssue(source, streaming), [source, streaming])
+  const frame = useRef<HTMLDialogElement>(null)
+  const toggle = useRef<HTMLButtonElement>(null)
+  const [expanded, setExpanded] = useState(false)
+  const [pending, setPending] = useState<{ type: 'send' | 'open' | 'copy'; text: string } | null>(null)
+  const dirty = useRef<Record<string, unknown> | null>(null)
+  const flushTimer = useRef<number | undefined>(undefined)
+  const flush = useCallback(() => {
+    clearTimeout(flushTimer.current)
+    if (storageKey && dirty.current) writeIuiState(storageKey, dirty.current)
+    dirty.current = null
+  }, [storageKey])
+  useEffect(() => {
+    const hidden = () => { if (document.hidden) flush() }
+    window.addEventListener('pagehide', flush)
+    window.addEventListener('lumen:flush-iui', flush)
+    document.addEventListener('visibilitychange', hidden)
+    return () => { flush(); window.removeEventListener('lumen:flush-iui', flush); window.removeEventListener('pagehide', flush); document.removeEventListener('visibilitychange', hidden) }
+  }, [flush])
+  function changeWorkspace(next: boolean) {
+    const dialog = frame.current
+    if (!dialog || expanded === next) return
+    if (typeof dialog.showModal !== 'function') return
+    dialog.close()
+    if (next) dialog.showModal()
+    else dialog.show()
+    setExpanded(next)
+    toggle.current?.focus({ preventScroll: true })
+  }
   const [savedState] = useState<Record<string, unknown> | undefined>(() => readIuiState(storageKey))
   const [statusMessage, setStatusMessage] = useState('')
   const [checkState, setCheckState] = useState<{
@@ -169,12 +200,12 @@ export function IntelligentUiBlock({
 
   // Post-stream static check (lazy-loaded so the catalog never ships on first paint).
   useEffect(() => {
-    if (streaming || !source.trim()) return
+    if (streaming || blocked || !source.trim()) return
     let cancelled = false
     void import('@open-intelligent-ui/core/check')
       .then(mod => {
         if (cancelled) return
-        const result = mod.checkMarkup(source)
+        const result = mod.checkMarkup(source, { components: LUMEN_IUI_COMPONENTS, tools: [] })
         const repairText = !result.ok ? mod.repairMessage(result) : ''
         setCheckState({ source, result, repairText })
       })
@@ -184,7 +215,7 @@ export function IntelligentUiBlock({
     return () => {
       cancelled = true
     }
-  }, [source, streaming])
+  }, [source, streaming, blocked])
 
   const handleStateChange = useCallback(
     (next: Record<string, unknown>) => {
@@ -204,53 +235,46 @@ export function IntelligentUiBlock({
         const serialized = JSON.stringify(next)
         if (serialized === lastStateJson.current) return
         lastStateJson.current = serialized
-        writeIuiState(storageKey, next)
+        dirty.current = next
+        clearTimeout(flushTimer.current)
+        flushTimer.current = window.setTimeout(flush, 220)
       } catch {}
     },
-    [storageKey, streaming],
+    [storageKey, streaming, flush],
   )
 
   const handleAction = useCallback(
     (action: SurfaceAction): boolean | undefined => {
+      if (streaming) return true
       if (action.type === 'send') {
-        if (!canSend || !onSend) {
-          announce('当前正在生成回答，请稍候再操作。')
-          return true
-        }
+        if (!canSend || !onSend) { announce('请等待当前回答生成完成。'); return true }
         const message = formatSendAction(action.text, action.data)
-        if (message) onSend(message)
-        return true
-      }
-      if (action.type === 'copy') {
-        const text = typeof action.text === 'string' ? action.text : ''
-        if (!text) return true
-        const copyAsync = navigator.clipboard?.writeText
-          ? navigator.clipboard.writeText(text).then(
-              () => true,
-              () => legacyCopy(text),
-            )
-          : Promise.resolve(legacyCopy(text))
-        void copyAsync.then(ok => announce(ok ? '已复制到剪贴板' : '复制失败，请手动复制'))
-        return true
-      }
-      if (action.type === 'open') {
-        if (!isSafeExternalUrl(action.url)) {
-          announce('已拦截不安全链接')
-          return true
-        }
-        window.open(new URL(action.url.trim()).href, '_blank', 'noopener,noreferrer')
-        return true
-      }
-      return undefined
-    },
-    [announce, canSend, onSend],
+        if (message.length > 2400) { announce('追问过长，未发送。'); return true }
+        if (message) setPending({ type: 'send', text: message })
+      } else if (action.type === 'copy') {
+        if (action.text && action.text.length <= 2400) setPending({ type: 'copy', text: action.text })
+      } else if (action.type === 'open') {
+        if (isSafeExternalUrl(action.url) && action.url.length <= 1600) setPending({ type: 'open', text: action.url })
+        else announce('已拦截无效链接')
+      } else if (action.type === 'toast') announce(action.message.slice(0, 160))
+      return true // No unhandled action falls back to upstream browser behavior.
+    }, [announce, canSend, onSend, streaming],
   )
-
-  const allowUrl = useCallback(
-    (url: string, kind: 'link' | 'media') =>
-      kind === 'link' ? isSafeExternalUrl(url) : /^https:/i.test(url.trim()),
-    [],
-  )
+  function confirmAction() {
+    if (!pending || streaming || blocked) return
+    setPending(null)
+    if (pending.type === 'send') {
+      if (canSend && onSend) onSend(pending.text)
+    } else if (pending.type === 'open') {
+      if (isSafeExternalUrl(pending.text)) window.open(pending.text, '_blank', 'noopener,noreferrer')
+    } else {
+      const value = pending.text
+      const result = navigator.clipboard?.writeText ? navigator.clipboard.writeText(value).then(() => true, () => legacyCopy(value)) : Promise.resolve(legacyCopy(value))
+      void result.then(ok => announce(ok ? '已复制' : '复制失败，可手动复制'))
+    }
+  }
+  // An authored link must go through the explicit host confirmation above.
+  const allowUrl = useCallback(() => false, [])
 
   const currentCheck = !streaming && checkState?.source === source ? checkState : null
   const errorIssues = currentCheck?.result.errors
@@ -260,16 +284,25 @@ export function IntelligentUiBlock({
   const design = lumenIuiDesign(activeTheme)
   const scheme = iuiSchemeForTheme(activeTheme)
 
+  if (blocked) return <details className="lumen-iui-issues"><summary>此互动未运行：{blocked}</summary>
+    <p>正文不受影响。此内容仅作为文本保存，不会执行。</p>
+    <pre><code>{source.slice(0, 1200)}</code></pre>
+  </details>
+
   return (
-    <div className="lumen-iui-host" data-iui-theme={activeTheme} data-iui-streaming={streaming ? 'true' : 'false'}>
+    <dialog ref={frame} open role={expanded ? 'dialog' : 'group'} aria-label="交互工作区"
+      aria-modal={expanded ? true : undefined} data-expanded={expanded}
+      onCancel={e => { if (expanded) { e.preventDefault(); changeWorkspace(false) } }}
+      className="lumen-iui-host" data-iui-theme={activeTheme} data-iui-streaming={streaming ? 'true' : 'false'}>
+      {!streaming && <div className="lumen-iui-tools"><button ref={toggle} type="button" aria-expanded={expanded} onClick={() => changeWorkspace(!expanded)}>
+        {expanded ? '返回正文' : '展开互动'}</button></div>}
       <IuiErrorBoundary source={source} streaming={streaming}>
         <IntelligentUI
           source={source}
           streaming={streaming}
           design={design}
           scheme={scheme}
-          storage={storageKey ? iuiLocalStorage : undefined}
-          storageKey={storageKey}
+          components={LUMEN_IUI_COMPONENTS}
           initialState={savedState}
           onAction={handleAction}
           onStateChange={handleStateChange}
@@ -279,6 +312,12 @@ export function IntelligentUiBlock({
         />
       </IuiErrorBoundary>
 
+      {pending && <section className="lumen-iui-review" aria-label="确认互动操作">
+        <strong>{pending.type === 'send' ? '将作为下一条消息发送' : pending.type === 'open' ? '将打开外部地址' : '将复制到剪贴板'}</strong>
+        <p dir="auto">{pending.text}</p>
+        <button type="button" onClick={confirmAction} disabled={pending.type === 'send' && (!canSend || !onSend)}>确认{pending.type === 'send' ? '发送' : pending.type === 'open' ? '打开' : '复制'}</button>
+        <button type="button" onClick={() => setPending(null)}>取消</button>
+      </section>}
       <div
         role="status"
         aria-live="polite"
@@ -328,6 +367,6 @@ export function IntelligentUiBlock({
           </div>
         </details>
       ) : null}
-    </div>
+    </dialog>
   )
 }

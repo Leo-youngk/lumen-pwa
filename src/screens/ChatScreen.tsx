@@ -16,6 +16,32 @@ function answerContainer(node: Node | null) {
 /** Old messages are paged in rather than all mounted at once. */
 const PAGE_SIZE = 60
 
+type ReadingAnchor = { id: string; inset: number }
+
+// At most 60 messages in the DOM. Binary search finds the first visible item
+// without walking/forcing layout on every message during a scroll.
+function firstVisibleAnchor(feed: HTMLElement): ReadingAnchor | undefined {
+  const nodes = feed.querySelectorAll<HTMLElement>('[data-message-id]')
+  const top = feed.getBoundingClientRect().top
+  let lo = 0
+  let hi = nodes.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (nodes[mid]!.getBoundingClientRect().bottom <= top) lo = mid + 1
+    else hi = mid
+  }
+  const node = nodes[lo]
+  return node?.dataset.messageId ? { id: node.dataset.messageId, inset: node.getBoundingClientRect().top - top } : undefined
+}
+
+function restoreAnchor(feed: HTMLElement, anchor: ReadingAnchor) {
+  const target = feed.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(anchor.id)}"]`)
+  if (target) {
+    const delta = target.getBoundingClientRect().top - feed.getBoundingClientRect().top - anchor.inset
+    if (Math.abs(delta) > 1) feed.scrollTop += delta
+  }
+}
+
 export interface ChatScreenProps {
   onOpenDrawer: () => void
   onOpenOptions: () => void
@@ -26,6 +52,7 @@ export interface ChatScreenProps {
   importStatus: string
   onSent: () => void
   /** Scroll to this message once the conversation is on screen. */
+  jumpRequest?: number
   jumpMessageId?: string | null
 }
 
@@ -39,6 +66,7 @@ export function ChatScreen({
   importStatus,
   onSent,
   jumpMessageId,
+  jumpRequest = 0,
 }: ChatScreenProps) {
   const {
     active,
@@ -72,27 +100,46 @@ export function ChatScreen({
   const [belowFold, setBelowFold] = useState(false)
 
   const messages = active?.messages ?? []
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
-  const visible = messages.length > visibleCount ? messages.slice(messages.length - visibleCount) : messages
-  const hiddenCount = messages.length - visible.length
+  // Retain at most one screenful of message *nodes* around a search hit, even
+  // in the middle of a very old transcript. null means follow its latest page.
+  const positions = useRef(new Map<string, { start: number | null; top: number; stick: boolean; anchor?: ReadingAnchor }>())
+  const pinnedAnchor = useRef<ReadingAnchor | undefined>(undefined)
+  const wantedJump = jumpMessageId ? `${jumpRequest}:${jumpMessageId}` : ''
+  const [windowScope, setWindowScope] = useState({ conversationKey, wantedJump })
+  const [pageStart, setPageStart] = useState<number | null>(null)
+  const pending = useRef<{ jump?: string; top?: number; bottom?: boolean; anchor?: ReadingAnchor } | null>(null)
+  if (windowScope.conversationKey !== conversationKey || windowScope.wantedJump !== wantedJump) {
+    setWindowScope({ conversationKey, wantedJump })
+    const hit = jumpMessageId ? messages.findIndex(message => message.id === jumpMessageId) : -1
+    if (hit >= 0) {
+      setPageStart(Math.max(0, hit - Math.floor(PAGE_SIZE / 2)))
+      pending.current = { jump: jumpMessageId! }
+    } else if (windowScope.conversationKey !== conversationKey) {
+      const saved = positions.current.get(conversationKey)
+      setPageStart(saved?.start ?? null)
+      pending.current = saved && !saved.stick ? { top: saved.top, anchor: saved.anchor } : { bottom: true }
+    }
+  }
+  const start = Math.min(pageStart ?? Infinity, Math.max(0, messages.length - PAGE_SIZE))
+  const visible = messages.slice(start, start + PAGE_SIZE)
+  const hiddenCount = start
+  const newerCount = Math.max(0, messages.length - start - visible.length)
   const generating = streamingId === active?.id
   const modelReady = modelStatus.state === 'ready' && Boolean(model)
   const canRetry = !streaming && !uploading && modelReady
   const canSendIui = !streaming && !uploading && !readingProgress && modelReady
   const handleIuiSend = useCallback((text: string) => {
     if (!canSendIui) return
-    stick.current = true
-    setBelowFold(false)
+    goToTail()
     void send(text)
     if (!active) onSent()
-  }, [active, canSendIui, onSent, send])
+  }, [active, canSendIui, onSent, send, pageStart])
   const last = messages.at(-1)
   const canContinue = last?.role === 'assistant' && last.incomplete && Boolean(last.content.trim())
   if (draftScope !== conversationKey) {
     setDraftScope(conversationKey)
     setSelection('')
     setBelowFold(false)
-    setVisibleCount(PAGE_SIZE)
   }
   const progressLabel = !generating ? '' : readingProgress?.stage === 'direct'
     ? '正在发送所选范围内的全部正文…'
@@ -109,14 +156,17 @@ export function ChatScreen({
     const node = feed.current
     const content = transcript.current
     if (!node || !content) return
+    const releaseAnchor = () => { pinnedAnchor.current = undefined }
     const followLatest = () => {
+      if (pinnedAnchor.current) { restoreAnchor(node, pinnedAnchor.current); return }
       if (!stick.current) return
       const bottom = node.scrollHeight - node.clientHeight
       if (Math.abs(node.scrollTop - bottom) > 1) node.scrollTop = bottom
     }
     if (node.dataset.conversation !== String(conversationKey)) {
+      releaseAnchor()
       node.dataset.conversation = String(conversationKey)
-      stick.current = true
+      stick.current = pending.current?.bottom ?? !pending.current
     }
     followLatest()
     let frame = 0
@@ -124,9 +174,17 @@ export function ChatScreen({
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(followLatest)
     })
+    node.addEventListener('pointerdown', releaseAnchor, { passive: true })
+    node.addEventListener('touchstart', releaseAnchor, { passive: true })
+    node.addEventListener('wheel', releaseAnchor, { passive: true })
+    node.addEventListener('keydown', releaseAnchor)
     observer.observe(node)
     observer.observe(content)
     return () => {
+      node.removeEventListener('pointerdown', releaseAnchor)
+      node.removeEventListener('touchstart', releaseAnchor)
+      node.removeEventListener('wheel', releaseAnchor)
+      node.removeEventListener('keydown', releaseAnchor)
       observer.disconnect()
       cancelAnimationFrame(frame)
     }
@@ -141,6 +199,8 @@ export function ChatScreen({
       const valid = current && !current.isCollapsed && answer && feed.current?.contains(answer)
         && answer === answerContainer(current.focusNode)
       if (valid) {
+        stick.current = false
+        pinnedAnchor.current = undefined
         setSelection(current.toString().trim())
       } else {
         // A touch can dismiss the selection immediately before dispatching its click.
@@ -158,32 +218,52 @@ export function ChatScreen({
     const node = feed.current
     if (!node) return
     const distance = node.scrollHeight - node.scrollTop - node.clientHeight
-    stick.current = distance < 90
-    setBelowFold(distance > 180)
-  }, [])
+    const sel = window.getSelection()
+    const selecting = !!sel && !sel.isCollapsed && node.contains(sel.anchorNode)
+    const follow = !selecting && !newerCount && distance < 90
+    stick.current = follow
+    setBelowFold(Boolean(newerCount) || distance > 180)
+    // Only coordinates/IDs, bounded and in memory; never send scroll data upstream.
+    const cache = positions.current
+    if (!cache.has(conversationKey) && cache.size >= 32) cache.delete(cache.keys().next().value!)
+    const anchor = follow ? undefined : firstVisibleAnchor(node)
+    // WebKit does not always apply native scroll anchoring when lazy Markdown
+    // replaces skeletons above the viewport. Keep the item, not the old pixel.
+    pinnedAnchor.current = anchor
+    cache.set(conversationKey, { start: pageStart, top: node.scrollTop, stick: follow, anchor })
+  }, [conversationKey, newerCount, pageStart])
 
-  function jumpToLatest() {
+  function goToTail() {
     const node = feed.current
-    if (!node) return
+    pinnedAnchor.current = undefined
+    pending.current = pageStart !== null ? { bottom: true } : null
+    setPageStart(null)
     stick.current = true
-    node.scrollTop = node.scrollHeight
+    setBelowFold(false)
+    if (node) node.scrollTop = node.scrollHeight
   }
 
-  // A search hit opens the conversation at the matched message, not at the end.
-  useEffect(() => {
-    if (!jumpMessageId || !active) return
-    const timer = window.setTimeout(() => {
-      const container = feed.current?.querySelector(`[data-message-id="${CSS.escape(jumpMessageId)}"]`)
-      if (!container) return
+  useLayoutEffect(() => {
+    const node = feed.current
+    const move = pending.current
+    if (!node || !move) return
+    pending.current = null
+    pinnedAnchor.current = move.jump ? { id: move.jump, inset: 12 } : move.anchor
+    if (pinnedAnchor.current) {
       stick.current = false
-      setBelowFold(true)
-      container.scrollIntoView({
-        block: 'center',
-        behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
-      })
-    }, 60)
-    return () => window.clearTimeout(timer)
-  }, [jumpMessageId, active])
+      restoreAnchor(node, pinnedAnchor.current)
+    } else {
+      stick.current = Boolean(move.bottom) && !newerCount
+      node.scrollTop = move.bottom ? node.scrollHeight : move.top ?? 0
+    }
+    onScroll()
+  }, [conversationKey, wantedJump, pageStart, onScroll])
+
+  function changePage(next: number, alignBottom = false) {
+    pending.current = alignBottom ? { bottom: true } : { top: 0 }
+    stick.current = false
+    setPageStart(next >= messages.length - PAGE_SIZE ? null : Math.max(0, next))
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -220,17 +300,7 @@ export function ChatScreen({
               <div className="px-4 pb-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    // Keep the reading position: compensate for the height that
-                    // the newly inserted messages add above the viewport.
-                    const node = feed.current
-                    const before = node?.scrollHeight ?? 0
-                    setVisibleCount(count => count + PAGE_SIZE)
-                    requestAnimationFrame(() => {
-                      if (!node) return
-                      node.scrollTop += node.scrollHeight - before
-                    })
-                  }}
+                  onClick={() => changePage(start - PAGE_SIZE, true)}
                   className="min-h-9 rounded-full bg-field px-3 text-[13px] text-secondary active:opacity-60"
                 >
                   显示更早的 {Math.min(PAGE_SIZE, hiddenCount)} 条消息（还有 {hiddenCount} 条）
@@ -238,7 +308,7 @@ export function ChatScreen({
               </div>
             ) : null}
             {visible.map((message, offset) => {
-              const index = messages.length - visible.length + offset
+              const index = start + offset
               return message.role === 'user' ? (
                 <UserBubble key={message.id} message={message} />
               ) : (
@@ -260,6 +330,10 @@ export function ChatScreen({
                 />
               )
             })}
+            {newerCount > 0 ? (
+              <button type="button" className="mx-4 my-2 min-h-11 rounded-full bg-field px-3 text-[13px] text-secondary"
+                onClick={() => changePage(start + PAGE_SIZE)}>显示后续消息（还有 {newerCount} 条）</button>
+            ) : null}
             {generating && progressLabel ? (
               <p role="status" className="px-4 py-2 text-[13px] text-quiet">{progressLabel}</p>
             ) : null}
@@ -305,7 +379,7 @@ export function ChatScreen({
         {belowFold ? (
           <button
             type="button"
-            onClick={jumpToLatest}
+            onClick={goToTail}
             aria-label="滚动到最新消息"
             className={cn(
               'glass-chrome absolute bottom-3 left-1/2 z-10 grid size-9 -translate-x-1/2 place-items-center rounded-full',
@@ -324,13 +398,13 @@ export function ChatScreen({
       )}
 
       <Composer
+        key={conversationKey}
         inputRef={input}
         value={draft}
         onChange={setDraft}
         onSubmit={text => {
           clearDraft()
-          stick.current = true
-          setBelowFold(false)
+          goToTail()
           void send(text, quote || undefined)
           if (!active) onSent()
         }}

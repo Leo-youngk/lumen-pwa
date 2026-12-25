@@ -5,6 +5,7 @@ import { Sheet } from '@/components/Sheet'
 import { useLumen } from '@/state/LumenContext'
 import { cn } from '@/lib/cn'
 import type { ThemeName } from '@/lib/store'
+import { MemorySettings } from '@/components/MemorySettings'
 import { ProviderSheet } from '@/screens/ProviderSheet'
 import { maskKey } from '@/lib/providers'
 import { clearNoteCache, noteCacheStats } from '@/lib/readingCache'
@@ -114,6 +115,8 @@ export function SettingsScreen({
                 detail={modelStatus.state === 'error' ? modelStatus.message : undefined}
               />
             </List>
+
+            <MemorySettings />
 
             <List header="输入">
               <ToggleRow

@@ -1,4 +1,4 @@
-import { Activity, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
+import { Activity, Suspense, lazy, useCallback, useRef, useState } from 'react'
 import { ChatScreen } from '@/screens/ChatScreen'
 import { SignInScreen } from '@/screens/SignInScreen'
 import { Sheet } from '@/components/Sheet'
@@ -6,16 +6,18 @@ import { ContextSheet } from '@/components/ContextSheet'
 import { SideDrawer } from '@/components/SideDrawer'
 import { List, Row } from '@/components/List'
 import { Icon } from '@/components/Icon'
-import { importEpub, prepareEpubImporter } from '@/lib/epub'
+import { importEpub } from '@/lib/epub'
 import { isPinned, newId, putBook, saveConversations, sortConversations, type BookRecord, type Conversation } from '@/lib/store'
 import { useLumen } from '@/state/LumenContext'
 import { useTheme, useViewport } from '@/lib/viewport'
 import { useServiceWorker } from '@/lib/useServiceWorker'
 import { UpdateBanner } from '@/components/UpdateBanner'
 import { cn } from '@/lib/cn'
+import type { MemorySeed } from '@/components/MemorySettings'
 import { clearChatDraft } from '@/hooks/useChatDraft'
 
 /** Secondary screens stay out of the shell bundle: none of them is on the first paint. */
+const MemoryEditor = lazy(() => import('@/components/MemorySettings').then(m => ({ default:m.MemoryEditor })))
 const HistoryScreen = lazy(() => import('@/screens/HistoryScreen').then(m => ({ default: m.HistoryScreen })))
 const SettingsScreen = lazy(() => import('@/screens/SettingsScreen').then(m => ({ default: m.SettingsScreen })))
 const UsageScreen = lazy(() => import('@/screens/UsageScreen').then(m => ({ default: m.UsageScreen })))
@@ -40,6 +42,7 @@ export function App() {
   const settingsReturn = useRef<Route>('home')
   const [homeKey, setHomeKey] = useState(0)
   const navigationRevision = useRef(0)
+  const [memorySeed,setMemorySeed] = useState<MemorySeed|null>(null)
   const [drawer, setDrawer] = useState(false)
   const [models, setModels] = useState(false)
   const [scope, setScope] = useState(false)
@@ -47,7 +50,7 @@ export function App() {
   const [branches, setBranches] = useState(false)
   const [contextOpen, setContextOpen] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string; dependents: number } | null>(null)
-  const [jumpTarget, setJumpTarget] = useState<{ conversationId: string; messageId: string } | null>(null)
+  const [jumpTarget, setJumpTarget] = useState<{ conversationId: string; messageId: string; request: number } | null>(null)
   const [importStatus, setImportStatus] = useState('')
   const uploading = Boolean(importStatus)
   const uploadInFlight = useRef(false)
@@ -57,9 +60,6 @@ export function App() {
   useTheme(settings.theme)
   const busy = status === 'checking' || streaming || uploading
   const appUpdate = useServiceWorker(busy, () => saveConversations(conversations))
-  useEffect(() => {
-    if (status === 'authenticated') prepareEpubImporter()
-  }, [status])
 
   const navigate = useCallback((next: Route) => {
     if ((next === 'settings' || next === 'usage') && route !== 'settings' && route !== 'usage') {
@@ -81,7 +81,7 @@ export function App() {
   const openChat = useCallback((id: string, messageId?: string | null) => {
     openConversation(id)
     // A search hit opens the conversation scrolled to the real message.
-    setJumpTarget(messageId ? { conversationId: id, messageId } : null)
+    setJumpTarget(messageId ? { conversationId: id, messageId, request: navigationRevision.current + 1 } : null)
     navigate('chat')
   }, [navigate, openConversation])
 
@@ -210,6 +210,7 @@ export function App() {
               onUpload={file => void upload(file, activeId)}
               importStatus={importStatus}
               onSent={() => navigate('chat')}
+              jumpRequest={jumpTarget?.request ?? 0}
               jumpMessageId={jumpTarget?.conversationId === activeId ? jumpTarget.messageId : null}
             />
           </Activity>
@@ -249,6 +250,7 @@ export function App() {
         <ModelSheet open={models} onClose={() => setModels(false)} />
         <ScopeSheet open={scope} onClose={() => setScope(false)} />
       </Suspense>
+      {memorySeed && <Suspense fallback={null}><MemoryEditor open seed={memorySeed} onClose={()=>setMemorySeed(null)} /></Suspense>}
       <ContextSheet open={contextOpen} onClose={() => setContextOpen(false)} />
       <BranchMap open={branches} onClose={() => setBranches(false)} focusId={activeId ?? null} />
       <Sheet open={Boolean(pendingDelete)} title="删除对话" onClose={() => setPendingDelete(null)}>
@@ -265,8 +267,8 @@ export function App() {
             type="button"
             onClick={() => {
               if (!pendingDelete) return
-              deleteConversation(pendingDelete.id)
-              if (pendingDelete.id === activeId) navigate('home')
+              const deleted = deleteConversation(pendingDelete.id)
+              if (deleted && pendingDelete.id === activeId) navigate('home')
               setPendingDelete(null)
             }}
             className="w-full rounded-[14px] bg-danger py-3.5 text-center text-[17px] text-white active:opacity-60"
@@ -284,6 +286,7 @@ export function App() {
         activeId={activeId}
         onOpen={openChat}
         onNew={newConversation}
+        onSearch={() => navigate('history')}
         onSettings={() => navigate('settings')}
         onDelete={id => {
           const target = conversations.find(item => item.id === id)
@@ -324,6 +327,18 @@ export function App() {
                 onClick={() => {
                   setBranches(true)
                   setOptions(false)
+                }}
+              />
+            ) : null}
+            {active?.messages.some(m=>m.role==='user') ? (
+              <Row
+                icon="idea"
+                label="留下学习线索"
+                onClick={() => {
+                  const m = active.messages.filter(item=>item.role==='user').at(-1)
+                  if (!m) return
+                  setOptions(false)
+                  setMemorySeed({ text:m.content, source:{ conversationId:active.id, messageId:m.id, at:m.createdAt } })
                 }}
               />
             ) : null}
@@ -368,8 +383,7 @@ export function App() {
           <button
             type="button"
             onClick={() => {
-              clearAll()
-              navigate('home')
+              if (clearAll()) navigate('home')
               setOptions(false)
             }}
             className="mx-4 w-[calc(100%-2rem)] py-2 text-center text-[13px] text-quiet active:opacity-50"

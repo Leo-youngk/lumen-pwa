@@ -8,7 +8,8 @@ import { MathBlock } from './Math'
 import { MathErrorBoundary } from './MathErrorBoundary'
 import { GenerativeBlock } from './GenerativeBlock'
 import { parseUiBlock } from '@/lib/generative'
-import { extractIuiFences } from '@/lib/iuiStorage'
+import { prepareMath } from '@/lib/mathProse'
+import { prepareIuiFences } from '@/lib/iuiStorage'
 import type { ThemeName } from '@/lib/store'
 
 const IntelligentUiBlock = lazy(() =>
@@ -22,12 +23,12 @@ interface MarkdownIuiContextValue {
   canSend?: boolean
   onSend?: (text: string) => void
   messageStreaming: boolean
-  resolveBlockIndex: (body: string) => number
+  fencePrefix: string
 }
 
 const MarkdownIuiContext = createContext<MarkdownIuiContextValue>({
   messageStreaming: false,
-  resolveBlockIndex: () => 0,
+  fencePrefix: '',
 })
 
 function IuiSkeleton() {
@@ -89,15 +90,16 @@ function UiBlock({ body, incomplete }: { body: string; incomplete: boolean }) {
   )
 }
 
-function IuiFenceBlock({ body, incomplete }: { body: string; incomplete: boolean }) {
+function IuiFenceBlock({ body, incomplete, blockIndex }: { body: string; incomplete: boolean; blockIndex: number }) {
   const ctx = useContext(MarkdownIuiContext)
-  const blockIndex = ctx.resolveBlockIndex(body)
+  if (blockIndex >= 8) return <p className="text-quiet">本条回答的交互数量已达上限；正文仍可阅读。</p>
   const storageKey = ctx.conversationId && ctx.messageId
     ? `${ctx.conversationId}:${ctx.messageId}:${blockIndex}`
     : undefined
   return (
     <Suspense fallback={<IuiSkeleton />}>
       <IntelligentUiBlock
+        key={storageKey ?? blockIndex}
         source={body}
         streaming={incomplete && ctx.messageStreaming}
         theme={ctx.theme}
@@ -111,14 +113,17 @@ function IuiFenceBlock({ body, incomplete }: { body: string; incomplete: boolean
 
 function MarkdownCode({ className, children }: React.ComponentProps<'code'>) {
   const incomplete = useIsCodeFenceIncomplete()
+  const { fencePrefix } = useContext(MarkdownIuiContext)
   const text = String(children ?? '').replace(/\n$/, '')
   const classes = className?.split(/\s+/) ?? []
   if (classes.includes('math-display') || classes.includes('math-inline')) {
     return <MathBlock tex={text} display={classes.includes('math-display')} />
   }
   const language = /language-([\w+-]+)/.exec(className ?? '')?.[1]
-  if (language === 'iui') {
-    return <IuiFenceBlock body={text} incomplete={incomplete} />
+  if (language === 'lumen-note' && incomplete) return null
+  const suffix = fencePrefix && language?.startsWith(fencePrefix) ? language.slice(fencePrefix.length) : ''
+  if (/^\d+$/.test(suffix)) {
+    return <IuiFenceBlock body={text} incomplete={incomplete} blockIndex={Number(suffix)} />
   }
   if (language === 'lumen-ui') {
     return <UiBlock body={text} incomplete={incomplete} />
@@ -224,59 +229,6 @@ const components = {
 const urlTransform: NonNullable<StreamdownProps['urlTransform']> = (url, key) =>
   (key === 'href' ? /^(https?:|mailto:|#)/i : /^https?:/i).test(url) ? url : ''
 
-/**
- * Normalise LaTeX delimiters that models emit but remark-math does not accept,
- * and escape a leading `$` before a number so `$100 降到 $85` is never read as
- * maths.
- *
- * This walks the string once. The previous version built a full mdast tree on
- * every render just to find code ranges, which is O(n) tree allocation per
- * streamed chunk — the single most expensive thing in the answer pipeline.
- */
-export function prepareMath(source: string): string {
-  if (!/\$|\\[[(]/.test(source)) return source
-
-  const lines = source.split('\n')
-  const out: string[] = []
-  let fence: string | null = null
-
-  for (const line of lines) {
-    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
-    if (fenceMatch) {
-      const char = fenceMatch[1]![0]!
-      if (!fence) fence = char
-      else if (char === fence) fence = null
-      out.push(line)
-      continue
-    }
-    if (fence) {
-      out.push(line)
-      continue
-    }
-    out.push(prepareMathLine(line))
-  }
-
-  return out.join('\n').replace(/\\\[([\s\S]+?)\\\]/g, (_, body: string) => `$$\n${body.trim()}\n$$`)
-}
-
-/** Only the parts of a line outside `inline code` are rewritten. */
-function prepareMathLine(line: string): string {
-  if (!/\$|\\[()]/.test(line)) return line
-  return line
-    .split(/(`+[^`]*`+)/g)
-    .map((part, index) => {
-      // Odd indexes are the code spans kept by the capture group.
-      if (index % 2 === 1) return part
-      return part
-        .replace(/\\\((.+?)\\\)/g, (_, body: string) => `$${body.trim()}$`)
-        // A lone `$$…$$` in the middle of a line is inline maths, not a block.
-        .replace(/\$\$([^\n$]+?)\$\$/g, (_, body: string) => `$${body.trim()}$`)
-        // `$100` at the start of a run is a price, not a formula opener.
-        .replace(/(^|[^\\$\w])\$(\d)/g, (_, lead: string, digit: string) => `${lead}\\$${digit}`)
-    })
-    .join('')
-}
-
 // The same string is often rendered twice in a row (setting a value, then a
 // re-render from a parent). Keep one entry so that is free.
 let cachedSource = ''
@@ -313,7 +265,7 @@ export const Markdown = memo(function Markdown({
   const deferred = useDeferredValue(source)
   const text = streaming ? deferred : source
   const prepared = useMemo(() => preparedMath(text), [text])
-  const iuiFences = useMemo(() => extractIuiFences(prepared), [prepared])
+  const iuiFences = useMemo(() => prepareIuiFences(prepared), [prepared])
   const iuiContext = useMemo<MarkdownIuiContextValue>(() => ({
     conversationId,
     messageId,
@@ -321,13 +273,7 @@ export const Markdown = memo(function Markdown({
     canSend,
     onSend,
     messageStreaming: streaming,
-    resolveBlockIndex: (body: string) => {
-      const exact = iuiFences.find(fence => fence.body === body)
-      if (exact) return exact.index
-      const trimmed = body.trim()
-      const loose = iuiFences.find(fence => fence.body.trim() === trimmed)
-      return loose ? loose.index : 0
-    },
+    fencePrefix: iuiFences.prefix,
   }), [conversationId, messageId, theme, canSend, onSend, streaming, iuiFences])
   // Definitions and references must be available to all paragraphs of the message.
   const splitBlocks = !/^\s{0,3}\[[^\n\]]+\]:/m.test(prepared)
@@ -350,7 +296,7 @@ export const Markdown = memo(function Markdown({
             skipHtml
             urlTransform={urlTransform}
           >
-            {prepared}
+            {iuiFences.source}
           </Streamdown>
         </MathErrorBoundary>
       </MarkdownIuiContext.Provider>

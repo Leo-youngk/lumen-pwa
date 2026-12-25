@@ -35,7 +35,7 @@ export const iuiLocalStorage: StorageLike = {
 export function readIuiState(storageKey?: string): Record<string, unknown> | undefined {
   if (!storageKey) return undefined
   const raw = iuiLocalStorage.getItem(storageEntryKey(storageKey))
-  if (!raw) return undefined
+  if (!raw || raw.length > MAX_STATE_BYTES) return undefined
   try {
     const parsed = JSON.parse(raw)
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -104,56 +104,38 @@ export interface IuiFenceInfo {
   closed: boolean
 }
 
-/**
- * Single linear pass collecting ` ```iui ` / `~~~iui` fenced blocks so every
- * block receives a deterministic sequential `blockIndex` inside its message.
- */
-export function extractIuiFences(source: string): IuiFenceInfo[] {
-  if (!source.includes('iui')) return []
+/** Stamp an in-memory ordinal before Markdown splits its stream into independent
+ * syntax trees. Content equality cannot identify two identical experiments.
+ * The prefix cannot occur in the input, so ordinary code cannot impersonate UI.
+ * The saved Markdown and the original v1 state keys are never rewritten. */
+export function prepareIuiFences(source: string) {
+  if (!source.includes('iui')) return { source, prefix: '', fences: [] as IuiFenceInfo[] }
+  const used = new Set(Array.from(source.matchAll(/iui-lumen-(\d+)z/g), m => m[1]))
+  let n = 0
+  while (used.has(String(n))) n++
+  const prefix = 'iui-lumen-' + n + 'z'
   const lines = source.split('\n')
   const fences: IuiFenceInfo[] = []
-  let openChar = ''
-  let openLength = 0
-  let inIui = false
-  let buffer: string[] = []
-
-  for (const line of lines) {
-    if (!openChar) {
-      const opener = /^\s{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line)
-      if (opener) {
-        openChar = opener[1]![0]!
-        openLength = opener[1]!.length
-        const info = (opener[2] ?? '').trim().split(/\s+/)[0] ?? ''
-        inIui = info === 'iui'
-        buffer = []
-      }
+  let close: RegExp | undefined, bodyStart = -1
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    if (close) {
+      if (!close.test(line)) continue
+      if (bodyStart >= 0) fences.push({ index: fences.length, body: lines.slice(bodyStart, i).join('\n'), closed: true })
+      close = undefined; bodyStart = -1
       continue
     }
-    const closer = new RegExp(`^\\s{0,3}${openChar}{${openLength},}\\s*$`)
-    if (closer.test(line)) {
-      if (inIui) {
-        fences.push({
-          index: fences.length,
-          body: buffer.join('\n'),
-          closed: true,
-        })
-      }
-      openChar = ''
-      openLength = 0
-      inIui = false
-      buffer = []
-      continue
-    }
-    if (inIui) buffer.push(line)
+    const opener = /^( {0,3})(\`{3,}|~{3,})(.*)$/.exec(line)
+    if (!opener) continue
+    const [, indent, marker, info = ''] = opener
+    if (marker![0] === '\`' && info.includes('\`')) continue
+    close = new RegExp('^ {0,3}' + marker![0] + '{' + marker!.length + ',}[ \\t\\r]*$')
+    if (!/^iui(?:\s|$)/.test(info.trimStart())) continue
+    bodyStart = i + 1
+    lines[i] = indent + marker! + prefix + fences.length
   }
-
-  if (openChar && inIui) {
-    fences.push({
-      index: fences.length,
-      body: buffer.join('\n'),
-      closed: false,
-    })
-  }
-
-  return fences
+  if (bodyStart >= 0) fences.push({ index: fences.length, body: lines.slice(bodyStart).join('\n'), closed: false })
+  return { source: lines.join('\n'), prefix, fences }
 }
+
+export function extractIuiFences(source: string): IuiFenceInfo[] { return prepareIuiFences(source).fences }

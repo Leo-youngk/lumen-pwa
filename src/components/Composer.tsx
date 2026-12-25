@@ -1,6 +1,9 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { lazy, Suspense, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { cn } from '@/lib/cn'
 import { Icon, IconButton } from './Icon'
+
+import { Sheet } from './Sheet'
+const SourceLookup = lazy(() => import('./SourceLookup').then(m => ({ default: m.SourceLookup })))
 
 export interface ComposerProps {
   value: string
@@ -42,6 +45,29 @@ export function Composer({
   onAttach,
 }: ComposerProps) {
   const upload = useRef<HTMLInputElement>(null)
+  const [extras, setExtras] = useState(false)
+  const [lookUp, setLookUp] = useState(false)
+  const sourceDraft = useRef({text:'', start:0, end:0})
+  function openSources() {
+    const entry=field.current
+    sourceDraft.current={text:entry?.value ?? value,start:entry?.selectionStart ?? value.length,end:entry?.selectionEnd ?? value.length}
+    setExtras(true)
+  }
+  function insertSource(note:string) {
+    // Append a bibliographic footnote, never replace a selected phrase or a draft.
+    // Snapshot before the native modal steals focus (important for iOS selection).
+    const before=sourceDraft.current
+    const base=value || before.text
+    const next=base ? base+'\n\n'+note : note
+    onChange(next);setLookUp(false)
+    requestAnimationFrame(()=>{
+      const entry=field.current
+      if(!entry||entry.value!==next)return
+      const preserve=before.text===base && (before.start!==before.end || before.end<base.length)
+      entry.focus({preventScroll:true})
+      entry.setSelectionRange(preserve?before.start:next.length,preserve?before.end:next.length)
+    })
+  }
   const isComposing = useRef(false)
   const [dragging, setDragging] = useState(false)
   const dragDepth = useRef(0)
@@ -141,9 +167,9 @@ export function Composer({
         />
         <IconButton
           icon="plus"
-          label="上传书籍"
-          onClick={() => upload.current?.click()}
-          disabled={attachDisabled || streaming}
+          label="资料与引用"
+          onClick={openSources}
+          disabled={streaming}
           className="size-11 shrink-0 border border-edge bg-transparent text-secondary"
         />
 
@@ -187,6 +213,11 @@ export function Composer({
           />
         </button>
       </form>
+      {extras && <Sheet open title="资料与引用" onClose={() => setExtras(false)}>
+        <button type="button" className="block min-h-11 w-full text-left" onClick={()=>{setExtras(false);setLookUp(true)}}>查找论文出处</button>
+        {!attachDisabled && <button type="button" className="block min-h-11 w-full text-left" onClick={()=>{setExtras(false);upload.current?.click()}}>打开已有 EPUB</button>}
+      </Sheet>}
+      {lookUp && <Suspense fallback={null}><SourceLookup onClose={()=>setLookUp(false)} onUse={insertSource}/></Suspense>}
     </div>
   )
 }

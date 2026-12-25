@@ -85,6 +85,11 @@ export interface Message {
   content: string
   quote?: string
   reasoning?: string
+  durablePrefixChars?: number
+  durableRunId?: string
+  durableCueNonce?: string
+  // Only while replacing a completed reply. Never included in model payloads.
+  durableOriginal?: Pick<Message,'id'|'role'|'content'|'reasoning'|'createdAt'|'blocks'>
   incomplete?: boolean
   createdAt: number
   requestId?: string
@@ -117,6 +122,7 @@ export interface Conversation {
   id: string
   title: string
   model: string
+  inferenceRuntime?: 'antigravity'
   modelProviderId?: string
   messages: Message[]
   book?: BookRecord

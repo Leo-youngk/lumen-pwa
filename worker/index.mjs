@@ -1,3 +1,6 @@
+import { acpMemoryBase, applyPersonalContext, memoryCueInstruction, memoryDestination } from './personal-context.mjs';
+import { agyGateway } from './agy-gateway.mjs';
+import { withAnswerPolicy } from './answer-policy.mjs';
 import { handleEpub } from './epub.mjs';
 import { createParser } from 'eventsource-parser';
 import { goBaseUrl, isOpenCodeGo, providerRoute, providerProtocol, providerReasoningParams, providerChatUrl, providerModelsUrl, providerAuthHeaders, isDirectOpenAi, isDirectGemini, geminiThinkingConfig, providerSessionHeaders, parseProviderUsage, usageEvent } from './provider.mjs';
@@ -305,13 +308,20 @@ async function handleChat(request, env) {
   if (latestUser && latestUser.content.length > MAX_CONTENT_LENGTH) {
     return json({ error: "这条消息（含选中的引用）过长，请缩短后重试。" }, 413);
   }
+  if (Array.isArray(payload.messages) && (payload.messages.length > MAX_MESSAGES ||
+      payload.messages.some(item => (item?.content?.length ?? 0) > MAX_CONTENT_LENGTH || (item?.reasoning_content?.length ?? 0) > MAX_CONTENT_LENGTH) ||
+      payload.messages.reduce((size,item) => size+(item?.content?.length??0)+(item?.reasoning_content?.length??0),0)>MAX_TOTAL_CONTENT_LENGTH)) {
+    return json({error:"对话已超过传输上限，请压缩上下文或新建对话。未悄悄丢弃较早消息。",code:"context_limit"},413)
+  }
   const messages = normalizeMessages(payload.messages);
   if (!messages) return json({ error: "\u81F3\u5C11\u9700\u8981\u4E00\u6761\u6709\u6548\u7684 user \u6216 assistant \u6D88\u606F\u3002" }, 400);
   const rawSystem = typeof payload.system === "string" ? payload.system : "";
   const uiMode = payload.generative_ui_mode === "auto" || payload.generative_ui_mode === "visual-first" || payload.generative_ui_mode === "text-only"
     ? payload.generative_ui_mode
     : "text-only";
-  const system = mergeSystemPrompt(rawSystem, uiMode);
+  const profile = mergeSystemPrompt(rawSystem, uiMode);
+  const baseSystem = payload.reply_profile === 'knowledge-v1' ? withAnswerPolicy(profile) : profile;
+  const system = [baseSystem, memoryCueInstruction(payload.memory_cue)].filter(Boolean).join('\n\n');
   if (system.length > MAX_SYSTEM_LENGTH) return json({ error: "原文请求过大，无法完整发送。" }, 413);
   const { baseUrl, source: baseUrlSource, error: baseUrlError } = upstreamBaseUrl(request, env);
   if (baseUrlError) {
@@ -320,6 +330,7 @@ async function handleChat(request, env) {
   }
   const model = typeof payload.model === "string" ? payload.model.trim() : "";
   if (!model) return json({ error: "请先选择模型。", code: "model_required" }, 400);
+  if (!await applyPersonalContext(messages, payload.personal_context, model, baseUrl)) return json({ error: '接收方或记忆内容已变更。为保护隐私，未向模型发送；请在设置中重新确认或停用记忆。', code: 'memory_destination_changed' }, 409);
   if (model.length > 256) return json({ error: '模型 ID 太长。' }, 400)
   const serviceProtocol = request.headers.get('X-Api-Protocol')
   const endpointPath = providerRoute(baseUrl, model, payload.provider_protocol, serviceProtocol)
@@ -848,11 +859,33 @@ __name(handleConversations, "handleConversations");
 var index_default = {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/api/') && !['GET','HEAD','OPTIONS'].includes(request.method) &&
+        (request.headers.get('Sec-Fetch-Site') === 'cross-site' || request.headers.has('Origin') && request.headers.get('Origin') !== url.origin)) {
+      return json({error:'仅接受同源操作。',code:'origin_mismatch'},403)
+    }
     if (url.pathname === "/api/auth") return handleAuth(request, env);
     if (url.pathname.startsWith("/api/")) {
       if (request.method === "OPTIONS") return new Response(null, { status: 204 });
       if (!await isAuthenticated(request, env)) return json({ error: "\u9700\u8981\u5148\u767B\u5F55\u3002" }, 401);
-      if (url.pathname === "/api/health" && request.method === "GET") return json({ ok: true, provider: "opencode-go", model: env.OPENCODE_GO_MODEL || "deepseek-v4-pro" });
+      if (url.pathname === '/api/memory-target' && request.method === 'GET') {
+        if(env.LUMEN_BACKEND === 'antigravity' && !['X-Api-Key','X-Api-Base','X-Api-Protocol'].some(k=>request.headers.get(k)?.trim())) {
+          const acp = acpMemoryBase(env);
+          const identity = acp && await memoryDestination(acp);
+          return identity ? json(identity) : json({ error: 'Antigravity 接收方未确认' },409);
+        }
+        const dest = upstreamBaseUrl(request, env);
+        const identity = !dest.error && await memoryDestination(dest.baseUrl);
+        return identity ? json(identity) : json({error:'当前接收方不可确认'}, 409);
+      }
+      if (env.LUMEN_BACKEND === "antigravity") {
+        const response = await agyGateway(request, env)
+        if (response) return response
+      }
+      if (url.pathname === "/api/health" && request.method === "GET") {
+        const info=upstreamBaseUrl(request,env)
+        if(info.error)return json({error:info.error},400)
+        return json({ok:true,provider:isOpenCodeGo(info.baseUrl)?"opencode-go":"provider-api",model:null,quota:null,runtime:"request-stream"})
+      }
       if (url.pathname === "/api/epub" && request.method === "POST") return handleEpub(request);
       if (url.pathname === "/api/chat" && request.method === "POST") return handleChat(request, env);
       if (url.pathname === "/api/models" && request.method === "GET") return handleModels(request, env);

@@ -1,5 +1,7 @@
 const transientCodes = new Set([
-  'transport_interrupted', 'upstream_interrupted', 'upstream_timeout', 'upstream_unavailable', 'rate_limit',
+  // Only rejection before a turn is admitted is safe to repeat. A dropped
+  // stream / timeout may already have consumed a turn without visible text.
+  'rate_limit',
 ])
 
 function waitForRetry(ms, signal) {

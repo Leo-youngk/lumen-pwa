@@ -331,7 +331,7 @@
   html, body, #root {
     height: 100%;
     overflow: hidden;
-    touch-action: pan-x pan-y;
+    touch-action: auto; /* Preserve native pinch zoom and selection in long answers. */
   }
 
   /* iOS only shows a focus ring for keyboard users, but a web app has to keep

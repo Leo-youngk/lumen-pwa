@@ -1,3 +1,4 @@
+import { begin, replay, RunError, validRunId } from './durableChat'
 import { createParser } from 'eventsource-parser'
 
 /** Shape returned by `/api/models`. */
@@ -64,6 +65,7 @@ export class ApiError extends Error {
     readonly code?: string,
     readonly retryAfterMs?: number,
     readonly requestId?: string,
+    readonly terminal = false,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -117,6 +119,19 @@ export interface ClientOptions {
 }
 
 export class LumenClient {
+  private durable = false
+  get supportsDurableRuns() { return this.durable }
+  async cancelRun(id: string): Promise<void> {
+    if (!validRunId(id)) throw new ApiError('无效的生成标识。', 400)
+    const r = await this.request('/api/runs/'+id+'/cancel',{method:'POST',signal:AbortSignal.timeout(10000)})
+    if(!r.ok) throw new ApiError('未确认上游已收到停止请求。',r.status)
+  }
+  async resumeRun(id:string,onEvent:(e:ChatEvent)=>void,signal?:AbortSignal):Promise<void> {
+    try { await replay(this.request.bind(this),id,onEvent,signal) } catch(e) {
+      if(e instanceof RunError)throw new ApiError(e.message,e.status,e.code,undefined,id,e.terminal)
+      throw e
+    }
+  }
   constructor(
     private readonly origin = '',
     private readonly options: ClientOptions = { headers: () => ({}) },
@@ -169,9 +184,10 @@ export class LumenClient {
       const data = (await response.json().catch(() => ({}))) as { error?: string; code?: string; retryAfterMs?: number }
       throw new ApiError(data.error ?? '模型列表获取失败。', response.status, data.code, data.retryAfterMs)
     }
-    const data = (await response.json()) as { data?: RawModel[] } | RawModel[]
+    const data = (await response.json()) as { data?: RawModel[]; runtime?: string } | RawModel[]
     const list = Array.isArray(data) ? data : data?.data
     if (!Array.isArray(list)) throw new ApiError('模型列表格式异常，请检查模型服务。', 502)
+    this.durable = !Array.isArray(data) && data.runtime === 'antigravity'
     const ids = new Set<string>()
     return list
       .filter((item): item is RawModel & { id: string } => {
@@ -201,7 +217,7 @@ export class LumenClient {
       })
   }
 
-  async health(): Promise<{ ok: boolean; provider: string; model: string }> {
+  async health(): Promise<{ ok: boolean; provider: string; model: string | null; quota?: number | null }> {
     const response = await this.request('/api/health')
     if (!response.ok) throw new ApiError('服务状态不可用。', response.status)
     return response.json()
@@ -217,6 +233,12 @@ export class LumenClient {
     onEvent: (event: ChatEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
+    if(this.durable){
+      try { return await begin(this.request.bind(this),body,onEvent,signal) } catch(e) {
+        if(e instanceof RunError) throw new ApiError(e.message,e.status,e.code,undefined,String(body.lumen_run_id??''),e.terminal)
+        throw e
+      }
+    }
     const connection = new AbortController()
     const connectedSignal = signal ? AbortSignal.any([signal, connection.signal]) : connection.signal
     let timer: ReturnType<typeof setTimeout> | undefined

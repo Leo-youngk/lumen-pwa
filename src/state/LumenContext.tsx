@@ -10,7 +10,13 @@ import {
 } from 'react'
 import { ApiError, LumenClient, type ModelOption } from '@/lib/api'
 import { clearChatDraft } from '@/hooks/useChatDraft'
+import { parseMemoryCue, publishCue } from '@/lib/memoryCue'
+import { contextForTurn, suggestionsEnabled } from '@/lib/personalMemory'
 import { resolveOutputLimit } from '@/lib/modelLimits'
+import { lastPending, mayUseRuntime, terminalFailure } from '@/lib/pendingRun'
+import { estimateTokens, plannedOverhead } from '@/lib/contextPlan'
+import { branchSurfaces, forgetSurfaces } from '@/lib/interactiveHistory'
+import { attachContinuity } from '@/lib/requestContext'
 import { continuationQuestion, continuationWriter } from '@/lib/continuation'
 import { bookContext, type ReadingProgress } from '../../client/features.js'
 import { retryModel } from '../../client/retry-model.js'
@@ -57,13 +63,6 @@ import {
 } from '@/lib/store'
 
 type Status = 'checking' | 'authenticated' | 'unauthenticated' | 'unavailable'
-
-/** Index shape, redeclared so the search module stays out of the shell bundle. */
-export interface SearchIndexLike {
-  entries: unknown[]
-  builtAt: number
-  size: number
-}
 
 export type ModelStatus =
   | { state: 'loading' }
@@ -114,10 +113,6 @@ interface LumenContextValue {
 
   metrics: RequestMetrics[]
   clearRequestMetrics: () => void
-  searchIndex: SearchIndexLike | null
-  searchStatus: 'idle' | 'building' | 'ready'
-  buildSearchIndex: () => void
-
   models: ModelOption[]
   modelStatus: ModelStatus
   refreshModels: () => void
@@ -132,9 +127,9 @@ interface LumenContextValue {
   startConversation: (seed: Partial<Conversation>, open: boolean) => void
   updateConversation: (id: string, patch: Partial<Conversation>) => void
   branchConversation: (sourceId: string, messageId: string) => string | null
-  deleteConversation: (id: string) => void
+  deleteConversation: (id: string) => boolean
   togglePin: (id: string) => void
-  clearAll: () => void
+  clearAll: () => boolean
   storageError: string | null
 
   streaming: boolean
@@ -187,8 +182,10 @@ function makeConversation(seed: Partial<Conversation> = {}): Conversation {
     title: seed.title ?? '新对话',
     model: seed.model ?? '',
     modelProviderId: seed.modelProviderId,
+    inferenceRuntime: seed.inferenceRuntime,
     messages: seed.messages ?? [],
     book: seed.book,
+    branchOrigin: seed.branchOrigin,
     createdAt: seed.createdAt ?? now,
     updatedAt: seed.updatedAt ?? now,
   }
@@ -227,8 +224,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   const [activeProviderId, setActiveProviderId] = useState<string | null>(() =>
     migrateLegacyProvider(loadProviders(), loadSettings()).activeId)
   const [metrics, setMetrics] = useState<RequestMetrics[]>(loadMetrics)
-  const [searchIndex, setSearchIndex] = useState<SearchIndexLike | null>(null)
-  const [searchStatus, setSearchStatus] = useState<'idle' | 'building' | 'ready'>('idle')
+
 
   // Refs mirror state so the streaming callbacks and the client header hook
   // read the newest values without being re-created (which would restart the
@@ -242,6 +238,9 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   const activeProviderIdRef = useRef(activeProviderId)
   activeProviderIdRef.current = activeProviderId
   const abortRef = useRef<AbortController | null>(null)
+  const durableObserver = useRef<{ id: string; conversationId: string; client: LumenClient } | null>(null)
+  const attemptedResume = useRef(new Set<string>())
+  const [resumeTick, setResumeTick] = useState(0)
   const streamCheckpoint = useRef<{ id: string; read: () => { text: string; reasoning: string }; previous?: Message } | null>(null)
   const bookNotes = useRef<{ key: string; notes: NoteCache; forceBatches: boolean; stats: { hits: number; misses: number } } | null>(null)
 
@@ -340,6 +339,65 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     return () => controller.abort()
   }, [connection, status, modelRefresh])
 
+  // A cold start only observes a known run. Never repeat POST after an ambiguous failure.
+  useEffect(() => {
+    if (!historyReady || status !== 'authenticated' || modelStatus.state !== 'ready' || !connection.client.supportsDurableRuns || abortRef.current) return
+    const c = conversations.find(item => {
+      const pending = lastPending(item)
+      return pending?.durableRunId && !attemptedResume.current.has(pending.durableRunId) && item.modelProviderId === providerScope
+    })
+    const m = c && lastPending(c)
+    if (!c || !m?.durableRunId) return
+    const id = m.durableRunId
+    attemptedResume.current.add(id)
+    const controller = new AbortController()
+    abortRef.current = controller
+    durableObserver.current = { id, conversationId:c.id,client:connection.client }
+    setError(null); setStreamingId(c.id); setStreaming(true)
+    // Absolute replay from zero, never append to locally checkpointed partials.
+    const prefix = m.content.slice(0,Math.max(0,m.durablePrefixChars ?? 0))
+    startStream(m.id,prefix)
+    let text = '', reasoning = '', frame: number | undefined
+    const flush = () => {
+      window.clearTimeout(frame);frame=undefined
+      if(text)pushStreamText(m.id,text)
+      if(reasoning)pushStreamReasoning(m.id,reasoning)
+      text='';reasoning=''
+    }
+    const continuation=prefix ? continuationWriter(prefix,chunk=>{text+=chunk}):undefined
+    const finish = (complete:boolean, retain:boolean) => {
+      continuation?.finish()
+      flush()
+      const snap = endStream(m.id)
+      if(complete && snap && m.durableCueNonce) {
+        const user=c.messages.at(-2)
+        if(user?.role==='user'){
+          const extracted=parseMemoryCue(snap.text,m.durableCueNonce,user.content)
+          snap.text=extracted.text
+          if(extracted.seed && suggestionsEnabled())publishCue(m.id,{...extracted.seed,source:{conversationId:c.id,messageId:user.id,at:user.createdAt}})
+        }
+      }
+      setConversations(items=>items.map(item=>item.id!==c.id ? item : { ...item,
+        messages:item.messages.map(old=>old.id!==m.id ? old : !complete&&!retain&&old.durableOriginal ? old.durableOriginal : { ...old, content:snap?.text||old.content, durableOriginal:retain?old.durableOriginal:undefined, durableCueNonce:retain?old.durableCueNonce:undefined,
+          reasoning:snap?.reasoning||old.reasoning, incomplete:!complete, durablePrefixChars:retain ? old.durablePrefixChars:undefined, durableRunId:retain ? id:undefined }) }))
+    }
+    void connection.client.resumeRun(id,e=>{
+      if(e.type==='text') {if(continuation)continuation.push(e.text);else text+=e.text}
+      else if(e.type==='reasoning')reasoning+=e.text
+      if(frame===undefined)frame=window.setTimeout(flush,75)
+    },controller.signal).then(()=>{
+      flush()
+      if(!readStream(m.id).text.trim())throw new Error('服务器没有可恢复的回答正文。')
+      finish(true,false)
+    },failure=>{
+      const retain=!controller.signal.aborted && !terminalFailure(failure)
+      finish(false,retain)
+      if(!controller.signal.aborted)setError({id:c.id,message:retain?'暂时未能读取服务器中的回答，可重试恢复。不会重新生成或重复扣费。':'原生成已结束或不可用。已保留本机内容；可以手动重新提问。'})
+    }).catch(()=>{finish(false,false);setError({id:c.id,message:'服务器未返回完整正文。'})}).finally(()=>{
+      durableObserver.current=null;abortRef.current=null;setStreaming(false);setStreamingId(null)
+    })
+  },[conversations,connection,historyReady,modelStatus.state,status,providerScope,resumeTick])
+
   /* -------------------------------------------------------------- persist */
 
   const persistHistory = useCallback((history: Conversation[]) => {
@@ -393,27 +451,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     if (historyReady && !streaming) persistHistory(conversations)
   }, [conversations, historyReady, streaming, persistHistory])
 
-  // Keep a built index current without rebuilding it on every keystroke.
-  useEffect(() => {
-    if (!searchIndex || searchStatus !== 'ready') return
-    const latest = conversations[0]
-    if (!latest) return
-    const timer = window.setTimeout(() => {
-      void import('@/lib/search').then(module => {
-        setSearchIndex(current => (current
-          ? module.updateIndex(current as never, {
-            id: latest.id,
-            title: latest.title,
-            updatedAt: latest.updatedAt,
-            book: latest.book ? { title: latest.book.title } : undefined,
-            messages: latest.messages.map(message => ({ id: message.id, role: message.role, content: message.content })),
-          })
-          : current))
-      }).catch(() => {})
-    }, 400)
-    return () => window.clearTimeout(timer)
-  }, [conversations, searchIndex, searchStatus])
-
   const updateSettings = useCallback((patch: Partial<Settings>) => {
     setSettings(current => ({ ...current, ...patch }))
   }, [])
@@ -455,7 +492,10 @@ export function LumenProvider({ children }: { children: ReactNode }) {
 
   const testProvider = useCallback(async (profile: ProviderProfile, model: ModelOption) => {
     let text = ''
-    await modelConnection(profile).client.chat({
+    const testClient=modelConnection(profile).client
+    if (!profile.modelId) await testClient.models(AbortSignal.timeout(12000))
+    await testClient.chat({
+      ...(testClient.supportsDurableRuns ? {lumen_run_id:newId(),session_id:newId()}:{}),
       model: model.id,
       provider_protocol: model.protocol,
       messages: [{ role: 'user', content: 'Reply with OK.' }],
@@ -469,26 +509,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     try {
       localStorage.removeItem('lumen.metrics.v1')
     } catch {}
-  }, [])
-
-  /** Build the local search index off the main thread's critical path. */
-  const buildSearchIndex = useCallback(() => {
-    setSearchStatus('building')
-    const source = conversationsRef.current.map(conversation => ({
-      id: conversation.id,
-      title: conversation.title,
-      updatedAt: conversation.updatedAt,
-      book: conversation.book ? { title: conversation.book.title } : undefined,
-      messages: conversation.messages.map(message => ({ id: message.id, role: message.role, content: message.content })),
-    }))
-    // The index code is only needed once someone actually searches.
-    void import('@/lib/search')
-      .then(module => module.buildIndex(source))
-      .then(index => {
-        setSearchIndex(index)
-        setSearchStatus('ready')
-      })
-      .catch(() => setSearchStatus('idle'))
   }, [])
 
   const connectProvider = useCallback(async (apiBaseUrl: string, apiKey: string) => {
@@ -582,20 +602,28 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       title: `${source.title} · 分支`,
       model: source.model,
       modelProviderId: source.modelProviderId,
-      messages: prefix.map(message => ({ ...message, id: newId() })),
+      inferenceRuntime: source.inferenceRuntime,
+      messages: prefix.map(message => ({ ...message, durableRunId: undefined, durableCueNonce:undefined, durableOriginal:undefined, durablePrefixChars:undefined, id: newId() })),
       book: source.book,
       branchOrigin: { conversationId: sourceId, messageId },
     })
+    window.dispatchEvent(new Event('lumen:flush-iui'))
+    try { branchSurfaces(sourceId,branch.id,prefix.map((m,i)=>[m.id,branch.messages[i]!.id] as const),localStorage) } catch {}
     setConversations(current => [branch, ...current])
     openConversation(branch.id)
     return branch.id
   }, [openConversation])
 
   const deleteConversation = useCallback((id: string) => {
+    if (streamingId === id && durableObserver.current) {setError({id,message:'请先停止当前生成，再删除对话。'}); return false}
     if (streamingId === id) abortRef.current?.abort()
+    const removed = conversationsRef.current.find(item=>item.id===id)
+    window.dispatchEvent(new Event('lumen:flush-iui'))
+    if(removed)try{forgetSurfaces(id,removed.messages.map(m=>m.id),localStorage)}catch{}
     setConversations(current => current.filter(item => item.id !== id))
     clearChatDraft(id)
     if (activeIdRef.current === id) openConversation(null)
+    return true
   }, [openConversation, streamingId])
 
   const togglePin = useCallback((id: string) => {
@@ -605,11 +633,15 @@ export function LumenProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const clearAll = useCallback(() => {
+    if (durableObserver.current) {setError({id:durableObserver.current.conversationId,message:'请先停止当前生成，再清除历史。'}); return false}
     abortRef.current?.abort()
     bookNotes.current = null
+    window.dispatchEvent(new Event('lumen:flush-iui'))
+    try{for(const c of conversationsRef.current)forgetSurfaces(c.id,c.messages.map(m=>m.id),localStorage)}catch{}
     setConversations([])
     clearChatDraft()
     openConversation(null)
+    return true
   }, [openConversation])
 
   /* --------------------------------------------------------------- stream */
@@ -635,6 +667,13 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       const readingEffort = selectedModel?.reasoningOptions.find(option => option === 'none')
       const requestedOutput = resolveOutputLimit(selectedModel, currentSettings.outputTokenLimit)
       const requestClient = connection.client
+      const durable = requestClient.supportsDurableRuns
+      if (durable && conversation.book) {
+        setError({ id: conversationId, message: '旧书籍和笔记均已保留；本次订阅接入仅用于文本问答，不会自动发送书籍。' }); return
+      }
+      if (!mayUseRuntime(conversation, durable)) {
+        setError({ id: conversationId, message: '推理服务已改变。为避免将旧记录发给另一服务，请新开对话。' }); return
+      }
       const controller = new AbortController()
       abortRef.current = controller
       setStreaming(true)
@@ -644,6 +683,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       /* Turn-level accounting. Every field is either measured here or reported
          by the provider; nothing is back-filled with a zero. */
       const turnId = newId()
+      const cueNonce = !resume && !replaceId && !conversation.book && currentSettings.generativeUiMode !== 'text-only' && suggestionsEnabled() ? crypto.randomUUID() : undefined
       const turnStartedAt = Date.now()
       let firstEventMs: number | undefined
       let firstTextMs: number | undefined
@@ -666,20 +706,28 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         incomplete: true,
         createdAt: Date.now(),
       }
+      // A fresh logical inference gets a fresh run id, even if the bubble is reused.
+      const runId = durable ? newId() : undefined
       const answerId = answer.id
-      setConversations(current =>
-        current.map(item =>
+      const original = previousAnswer && !previousAnswer.incomplete && !continuing ? { id:previousAnswer.id, role:previousAnswer.role, content:previousAnswer.content, reasoning:previousAnswer.reasoning, createdAt:previousAnswer.createdAt, blocks:previousAnswer.blocks } : undefined
+      const durableAnswer = runId ? { ...answer, durableRunId: runId, durableOriginal:original, durableCueNonce:cueNonce, durablePrefixChars: continuing ? answer.content.length : undefined } : answer
+      if (runId) {
+        attemptedResume.current.add(runId)
+        durableObserver.current = { id: runId, conversationId, client: requestClient }
+      }
+      const workingHistory = conversationsRef.current.map(item =>
           item.id === conversationId
             ? {
                 ...item,
                 model: selectedId,
                 modelProviderId: providerScope,
-                messages: [...item.messages.filter(message => message.id !== replaceId), answer],
+                messages: [...item.messages.filter(message => message.id !== replaceId), durableAnswer],
                 updatedAt: Date.now(),
               }
             : item,
-        ),
-      )
+        )
+      conversationsRef.current = workingHistory
+      setConversations(workingHistory)
 
       let answerStarted = false
       let receivedAnswer = false
@@ -691,7 +739,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       streamCheckpoint.current = {
         id: answerId,
         read: () => readStream(answerId),
-        previous: previousAnswer && !previousAnswer.incomplete ? previousAnswer : undefined,
+        previous: !runId && previousAnswer && !previousAnswer.incomplete ? previousAnswer : undefined,
       }
       const chat = async (body: Record<string, unknown>, signal: AbortSignal, streamAnswer: boolean) => {
         let report: UsageReport | null = null
@@ -733,22 +781,24 @@ export function LumenProvider({ children }: { children: ReactNode }) {
           const effort = selectedModel?.reasoningOptions.find(option => option === savedEffort)
           await requestClient.chat({
             ...body, model: selectedId, session_id: conversationId,
+            ...(runId && streamAnswer ? { lumen_run_id: runId } : {}),
             provider_protocol: selectedModel?.protocol,
             reasoning_effort: streamAnswer ? effort : readingEffort,
           }, event => {
             firstEventMs ??= Date.now() - turnStartedAt
             if (event.type === 'usage') {
-              const input = event.input ?? 0
-              const outputTokens = event.output ?? 0
-              report = { input, output: outputTokens, total: event.total ?? input + outputTokens }
+              const input = event.input
+              const outputTokens = event.output
+              const total = event.total ?? (input !== undefined && outputTokens !== undefined ? input + outputTokens : undefined)
+              if (input !== undefined && outputTokens !== undefined && total !== undefined) report = {input,output:outputTokens,total}
               const extra = event as {
                 cacheReadInput?: number; cacheWriteInput?: number; reasoningOutput?: number; source?: string
               }
               usageReported = true
               usageSource ||= extra.source ?? 'worker.usage'
-              usageTotals.input = (usageTotals.input ?? 0) + input
-              usageTotals.output = (usageTotals.output ?? 0) + outputTokens
-              usageTotals.total = (usageTotals.total ?? 0) + (event.total ?? input + outputTokens)
+              if (input !== undefined) usageTotals.input = (usageTotals.input ?? 0) + input
+              if (outputTokens !== undefined) usageTotals.output = (usageTotals.output ?? 0) + outputTokens
+              if (total !== undefined) usageTotals.total = (usageTotals.total ?? 0) + total
               if (typeof extra.cacheReadInput === 'number') usageTotals.cacheRead = (usageTotals.cacheRead ?? 0) + extra.cacheReadInput
               if (typeof extra.cacheWriteInput === 'number') usageTotals.cacheWrite = (usageTotals.cacheWrite ?? 0) + extra.cacheWriteInput
               if (typeof extra.reasoningOutput === 'number') usageTotals.reasoning = (usageTotals.reasoning ?? 0) + extra.reasoningOutput
@@ -777,6 +827,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       }
 
       try {
+        if (runId) await saveConversations(workingHistory) // persist the recovery handle before dispatch
         const transcript = conversation.messages
           .filter(item => item.id !== replaceId && !item.incomplete && item.content.trim())
         // A compaction only changes what is *sent*: the transcript on screen and
@@ -785,7 +836,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
           conversation.activeCompactId, conversationId, conversation.messages,
         )
         const compactedIds = new Set(compacted?.coveredMessageIds ?? [])
-        const messages = transcript
+        const historyTurns = transcript
           .filter(item => !compactedIds.has(item.id))
           .map(item => ({
             role: item.role,
@@ -793,31 +844,33 @@ export function LumenProvider({ children }: { children: ReactNode }) {
               ? continuationQuestion(question, answer.content, selectedModel?.contextTokens) : modelContent(item),
             reasoning_content: item.reasoning,
           }))
-        if (compacted) {
-          messages.unshift({
-            role: 'assistant' as const,
-            content: `【此前对话的摘要】\n${compacted.summary}`,
-            reasoning_content: undefined,
-          })
-        }
+        const messages = attachContinuity(historyTurns, compacted?.summary)
         const modelLimit = selectedModel?.outputTokens ?? Infinity
         let maxOutput = requestedOutput === undefined ? undefined : Math.min(requestedOutput, modelLimit)
         const uiMode = currentSettings.generativeUiMode ?? 'auto'
+        // Only a final answer may use opted-in memory. Reading/compaction/retries
+        // never learn privately or persist the augmented input in the transcript.
         const writeAnswer = async (system?: string, splitInsteadOfRetry?: (failure: unknown) => boolean) => {
           setReadingProgress({ stage: 'answer', done: 0, total: 0 })
           await retryModel(
             () => {
               answerStarted = false
+              // Reread before EACH attempted send: deletion/revocation while a
+              // retry was waiting applies even to this in-flight conversation.
+              const personalContext = !resume && !conversation.book ? contextForTurn(user.content, providerScope, selectedId) : undefined
               return chat({
                 messages,
+                reply_profile: 'knowledge-v1',
                 system,
+                ...(personalContext ? { personal_context: personalContext } : {}),
+                ...(cueNonce ? { memory_cue:cueNonce } : {}),
                 ...(uiMode !== 'text-only' ? { generative_ui_mode: uiMode } : {}),
                 max_tokens: maxOutput,
               }, controller.signal, true)
             },
             controller.signal,
             {
-              canRetry: failure => !answerStarted && !splitInsteadOfRetry?.(failure),
+              canRetry: failure => !runId && !answerStarted && !splitInsteadOfRetry?.(failure),
               onRetry: () => {
                 retryCount += 1
                 setReadingProgress({ stage: 'retry', done: 0, total: 0 })
@@ -903,17 +956,21 @@ export function LumenProvider({ children }: { children: ReactNode }) {
           }
         } else {
           if (maxOutput !== undefined && selectedModel.contextTokens) {
-            const encoder = new TextEncoder()
-            const promptReserve = uiMode === 'text-only' ? 1024 : 2600
+            const promptReserve = plannedOverhead(uiMode !== 'text-only')
             const input = messages.reduce((total, message) =>
-              total + encoder.encode(message.content + (message.reasoning_content ?? '')).length + 12, promptReserve)
+              total + estimateTokens(message.content + (message.reasoning_content ?? '')) + 10, promptReserve)
             maxOutput = Math.min(maxOutput, selectedModel.contextTokens - input)
-            if (maxOutput < 16) throw new Error('对话历史占用了模型的上下文，请新建对话后重试。')
+            if (maxOutput < 16) throw new Error('估计当前上下文空间不足。可先在对话选项中预览并应用摘要，或新开对话。')
           }
           await writeAnswer()
         }
         // Commit the streamed text once, in a single update.
         const final = endStream(answerId)
+        if (final && cueNonce) {
+          const extracted = parseMemoryCue(final.text, cueNonce, user.content)
+          if (extracted.seed && suggestionsEnabled()) publishCue(answerId, { ...extracted.seed, source:{conversationId, messageId:user.id, at:user.createdAt} })
+          final.text = extracted.text
+        }
         setConversations(current => current.map(item => item.id !== conversationId ? item : {
           ...item,
           messages: item.messages.map(message => message.id === answerId
@@ -922,6 +979,9 @@ export function LumenProvider({ children }: { children: ReactNode }) {
                 content: final?.text ?? message.content,
                 reasoning: final?.reasoning || message.reasoning,
                 incomplete: false,
+                durableRunId: undefined,
+                durablePrefixChars: undefined,
+                durableCueNonce:undefined, durableOriginal:undefined,
               }
             : message),
         }))
@@ -934,21 +994,24 @@ export function LumenProvider({ children }: { children: ReactNode }) {
           setError({ id: conversationId, message:
             (failure instanceof Error
               ? failure.message
-              : '请求失败。') + (previousAnswer && !previousAnswer.incomplete
+              : '请求失败。') + (!runId && previousAnswer && !previousAnswer.incomplete
               ? ' 已保留上一次的完整回答。'
               : receivedAnswer || continuing ? ' 已保留已生成的正文。' : ''),
           })
         }
         const partial = endStream(answerId)
+        const keepHandle = Boolean(runId && !controller.signal.aborted && !terminalFailure(cause))
         setConversations(current => current.map(item => item.id !== conversationId ? item : {
           ...item,
-          messages: previousAnswer && !continuing && (!previousAnswer.incomplete || !receivedAnswer)
+          messages: !keepHandle && previousAnswer && !continuing && (!previousAnswer.incomplete || !receivedAnswer)
             ? item.messages.map(message => message.id === answerId ? previousAnswer : message)
             : item.messages
-                .filter(message => message.id !== answerId || (partial?.text ?? message.content).trim())
+                .filter(message => message.id !== answerId || keepHandle || (partial?.text ?? message.content).trim())
                 .map(message => message.id === answerId
                   ? {
                       ...message,
+                      durableRunId: keepHandle ? runId : undefined,
+                      durableOriginal: keepHandle ? original : undefined, durableCueNonce:keepHandle ? cueNonce : undefined,
                       content: partial?.text ?? message.content,
                       reasoning: partial?.reasoning || message.reasoning,
                     }
@@ -993,6 +1056,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
           failureCode,
           requestId: failedRequestId,
         }))
+        durableObserver.current = null
         streamCheckpoint.current = null
         abortRef.current = null
         setReadingProgress(null)
@@ -1011,6 +1075,12 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       const existing = activeIdRef.current
         ? conversationsRef.current.find(item => item.id === activeIdRef.current)
         : undefined
+      if (existing && !mayUseRuntime(existing, connection.client.supportsDurableRuns)) {
+        setError({id:existing.id,message:'推理服务已改变。请新开对话，旧历史不会自动发送。'});return
+      }
+      if (existing && lastPending(existing)) {
+        setError({id:existing.id,message:'上次生成仍待恢复，请先恢复该回答。'});return
+      }
       const selected = selectedModelFor(existing)
       if (!selected) return
 
@@ -1028,12 +1098,13 @@ export function LumenProvider({ children }: { children: ReactNode }) {
       const conversation: Conversation = existing
         ? {
             ...existing,
+            inferenceRuntime: existing.inferenceRuntime ?? (connection.client.supportsDurableRuns ? 'antigravity' as const : undefined),
             title: existing.messages.length ? existing.title : deriveTitle(trimmed),
             messages: [...existing.messages, userMessage],
             updatedAt: Date.now(),
           }
         : {
-            ...makeConversation({ model: selected.id, modelProviderId: providerScope }),
+            ...makeConversation({ model: selected.id, modelProviderId: providerScope, inferenceRuntime: connection.client.supportsDurableRuns ? 'antigravity' : undefined }),
             title: deriveTitle(trimmed),
             messages: [userMessage],
           }
@@ -1046,11 +1117,17 @@ export function LumenProvider({ children }: { children: ReactNode }) {
 
       await run(conversation, userMessage)
     },
-    [openConversation, run, models, modelStatus, providerScope, selectedModelFor],
+    [openConversation, run, models, modelStatus, providerScope, selectedModelFor, connection],
   )
 
-  const stop = useCallback(() => {
-    abortRef.current?.abort()
+  const stop = useCallback(async () => {
+    const d = durableObserver.current
+    const controller = abortRef.current
+    if (d) {
+      try { await d.client.cancelRun(d.id) }
+      catch { setError({id:d.conversationId,message:'尚未确认服务器停止；请恢复连接后重试。'});return }
+    }
+    controller?.abort()
   }, [])
 
   const repeatAnswer = useCallback(async (resume: boolean) => {
@@ -1059,6 +1136,9 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     const lastUser = [...conversation.messages].reverse().find(item => item.role === 'user')
     if (!lastUser) return
     const last = conversation.messages.at(-1)
+    if(lastPending(conversation) && last?.durableRunId) {
+      attemptedResume.current.delete(last.durableRunId); setResumeTick(v=>v+1); return
+    }
     if (resume && (last?.role !== 'assistant' || !last.incomplete || !last.content.trim())) return
     await run(conversation, lastUser, last?.role === 'assistant' ? last.id : undefined, resume)
   }, [run])
@@ -1082,6 +1162,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     const conversation = conversationsRef.current.find(item => item.id === activeIdRef.current)
     if (!conversation) return { ok: false as const, error: '没有打开的对话。' }
     if (abortRef.current) return { ok: false as const, error: '正在生成回答，请先停止。' }
+    if(!mayUseRuntime(conversation,connection.client.supportsDurableRuns)) return {ok:false as const,error:'服务已改变，未发送旧记录。'}
     const plan = (await import('@/lib/compact')).planCompaction(
       conversation.messages.map(message => ({ id: message.id, role: message.role, content: message.content })),
       keepRecent,
@@ -1094,7 +1175,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     const transcript = covered
       .map(message => `${message.role === 'user' ? '用户' : '助手'}：${message.content}`)
       .join('\n\n')
-      .slice(0, 60_000)
+    if (transcript.length > 60_000) return { ok:false as const, error:'所选历史超过单次摘要上限，未创建不完整摘要。请保留更多最近消息或从较短的分支开始。' }
     const { COMPACT_PROMPT, saveSnapshot } = await import('@/lib/compact')
     if (abortRef.current || modelStatus.state !== 'ready' || !models.length) {
       return { ok: false as const, error: '请等待当前生成结束并确认模型已连接。' }
@@ -1106,7 +1187,10 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     setStreaming(true)
     let summary = ''
     try {
+      const compactRunId = connection.client.supportsDurableRuns ? newId() : undefined
+      if(compactRunId)durableObserver.current={id:compactRunId,conversationId:conversation.id,client:connection.client}
       await connection.client.chat({
+        ...(compactRunId ? {lumen_run_id:compactRunId}:{}),
         model: selectedModel.id,
         provider_protocol: selectedModel?.protocol,
         messages: [{ role: 'user', content: `${COMPACT_PROMPT}\n\n${transcript}` }],
@@ -1139,6 +1223,7 @@ export function LumenProvider({ children }: { children: ReactNode }) {
         error: failure instanceof Error ? failure.message : '摘要生成失败，未修改上下文设置。',
       }
     } finally {
+      durableObserver.current = null
       abortRef.current = null
       setStreaming(false)
     }
@@ -1193,9 +1278,6 @@ export function LumenProvider({ children }: { children: ReactNode }) {
     testProvider,
     metrics,
     clearRequestMetrics,
-    searchIndex,
-    searchStatus,
-    buildSearchIndex,
     models,
     modelStatus,
     refreshModels: useCallback(() => setModelRefresh(n => n + 1), []),

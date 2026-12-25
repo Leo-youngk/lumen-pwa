@@ -6,6 +6,7 @@
  * Revoking only moves the pointer back, so the full transcript stays readable.
  */
 
+import { estimateTokens } from './contextPlan'
 import { COMPACT_STORE, indexedTx, openDb } from '@/lib/store'
 
 export interface CompactSnapshot {
@@ -102,9 +103,9 @@ export function planCompaction(
 ): CompactPlan {
   const keep = Math.max(0, Math.min(keepRecent, messages.length))
   const covered = messages.slice(0, messages.length - keep)
-  // Roughly four characters per token, the same estimate the Context Lens uses.
+  // Use the same explicitly approximate estimator as the Context Lens.
   const tokensOf = (items: { content: string }[]) =>
-    items.reduce((total, message) => total + Math.ceil(message.content.length / 4), 0)
+    items.reduce((total, message) => total + estimateTokens(message.content), 0)
   const before = tokensOf(messages)
   const coveredTokens = tokensOf(covered)
   // The summary does not exist yet, so its size is bounded rather than asserted:
