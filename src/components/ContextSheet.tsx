@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Sheet } from '@/components/Sheet'
 import { useLumen } from '@/state/LumenContext'
-import { listSnapshots, planCompaction, type CompactSnapshot } from '@/lib/compact'
+import { listSnapshots, usableSnapshot, planCompaction, type CompactSnapshot } from '@/lib/compact'
 import { estimateBreakdown } from '@/lib/contextPlan'
 import { useChatDraft } from '@/hooks/useChatDraft'
 
@@ -38,17 +38,26 @@ export function ContextSheet({
   const [message, setMessage] = useState('')
   const [snapshots, setSnapshots] = useState<CompactSnapshot[]>([])
 
+  const [applied, setApplied] = useState<CompactSnapshot|null>(null)
+  useEffect(() => {
+    let current=true
+    if(open && active) void usableSnapshot(active.activeCompactId,active.id,active.messages).then(s=>{if(current)setApplied(s)})
+    return ()=>{current=false}
+  },[open,active])
+  const visibleSnapshot = applied?.conversationId===active?.id && applied?.id===active?.activeCompactId ? applied:null
   const model = models.find(item => item.id === active?.model)
   const breakdown = useMemo(
     () => estimateBreakdown({
-      messages: active?.messages ?? [],
+      messages: (active?.messages ?? []).filter(m=>!visibleSnapshot?.coveredMessageIds.includes(m.id)),
+      compactSummary: visibleSnapshot?.summary,
+      ui: (settings.generativeUiMode ?? 'auto') !== 'text-only',
       book: active?.book,
       quote,
       draft,
       modelLimit: model?.contextTokens,
       outputReserve: typeof settings.outputTokenLimit === 'number' ? settings.outputTokenLimit : undefined,
     }),
-    [active, quote, draft, model, settings.outputTokenLimit],
+    [active, quote, draft, model, settings.outputTokenLimit, settings.generativeUiMode,visibleSnapshot],
   )
   const plan = useMemo(
     () => (active ? planCompaction(active.messages.map(item => ({
@@ -107,7 +116,7 @@ export function ContextSheet({
             ) : null}
           </ul>
           <p className="mt-2 text-[12px] leading-relaxed text-quiet">
-            估算方式：{breakdown.estimateMethod}。实际输入以供应商返回的用量为准。
+            估算方式：{breakdown.estimateMethod}。本页是本地估算，书籍按体量粗估，未计本轮动态选材或记忆；实际输入以服务报告为准。
             {activeProvider ? ` 当前服务：${activeProvider.name}。` : ''}
           </p>
         </section>

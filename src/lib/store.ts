@@ -85,6 +85,8 @@ export interface Message {
   content: string
   quote?: string
   reasoning?: string
+  durablePrefixChars?: number
+  durableRunId?: string
   incomplete?: boolean
   createdAt: number
   requestId?: string
@@ -117,6 +119,7 @@ export interface Conversation {
   id: string
   title: string
   model: string
+  inferenceRuntime?: 'antigravity'
   modelProviderId?: string
   messages: Message[]
   book?: BookRecord

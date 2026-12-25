@@ -1,10 +1,7 @@
 /**
  * Context planning.
  *
- * One estimator feeds both the Context Lens and the request that is actually
- * sent, so the percentage a person sees is the percentage of the prompt the
- * Worker will receive. When a model's limit is unknown the plan says so instead
- * of inventing a denominator.
+ * Estimates aid planning, never stand in for tokenizer counts or provider billing.
  */
 
 import type { Conversation, Message } from '@/lib/store'
@@ -28,17 +25,15 @@ export interface ContextBreakdown {
   fits: 'yes' | 'no' | 'unknown'
 }
 
-/**
- * Four UTF-8 characters per token is the conservative estimate used for CJK and
- * Latin alike. It is not a tokenizer; every part is therefore flagged
- * `estimated` and the UI never presents it as an exact count.
- */
+/** Cheap, tokenizer-independent heuristic for mixed Chinese/Latin input.
+ * Three UTF-8 bytes per token is not a model guarantee, especially for math/code. */
 export function estimateTokens(text: string): number {
-  if (!text) return 0
-  return Math.ceil(text.length / 4)
+  return text ? Math.ceil(new TextEncoder().encode(text).length / 3) : 0
 }
-
-const SYSTEM_OVERHEAD = 120
+export function plannedOverhead(ui:boolean):number {
+  // Explicit short fixed allowance for formatting, plus approximate UI grammar.
+  return ui ? 1500 : 220
+}
 
 export function estimateBreakdown({
   messages,
@@ -48,6 +43,7 @@ export function estimateBreakdown({
   modelLimit,
   outputReserve,
   compactSummary,
+  ui = false,
 }: {
   messages: Message[]
   book?: Conversation['book']
@@ -56,16 +52,17 @@ export function estimateBreakdown({
   modelLimit?: number
   outputReserve?: number
   compactSummary?: string
+  ui?: boolean
 }): ContextBreakdown {
-  const historyTokens = messages.reduce(
-    (total, message) => total + estimateTokens(message.content) + estimateTokens(message.reasoning ?? ''), 0)
+  const historyTokens = messages.filter(m=>!m.incomplete).reduce(
+    (total, message) => total + 10 + estimateTokens(message.content) + estimateTokens(message.quote ?? '') + estimateTokens(message.reasoning ?? ''), 0)
   const parts: ContextPart[] = [
-    { kind: 'system', tokens: SYSTEM_OVERHEAD, estimated: true },
+    { kind: 'system', tokens: plannedOverhead(ui), estimated: true },
     { kind: 'history', tokens: historyTokens, estimated: true },
   ]
   // Only the size of the stored book is known; the actual selection is decided
   // by the reading planner at send time.
-  const bookTokens = book?.charCount ? Math.ceil(book.charCount / 4) : 0
+  const bookTokens = book?.charCount ? Math.ceil(book.charCount / 2) : 0
   if (bookTokens) parts.push({ kind: 'book', tokens: bookTokens, estimated: true })
   if (quote) parts.push({ kind: 'quote', tokens: estimateTokens(quote), estimated: true })
   if (compactSummary) parts.push({ kind: 'compact', tokens: estimateTokens(compactSummary), estimated: true })
@@ -83,7 +80,7 @@ export function estimateBreakdown({
     plannedInput,
     reservedOutput: outputReserve,
     parts,
-    estimateMethod: '按 4 个字符 ≈ 1 token 估算（未使用模型 tokenizer）',
+    estimateMethod: '文字按 UTF-8 字节数约三比一估算，格式与协议为预留；不等于真实 token 或剩余额度',
     scope: '当前会话',
     fits,
   }

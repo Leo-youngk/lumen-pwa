@@ -1,6 +1,9 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { lazy, Suspense, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { cn } from '@/lib/cn'
 import { Icon, IconButton } from './Icon'
+
+import { Sheet } from './Sheet'
+const SourceLookup = lazy(() => import('./SourceLookup').then(m => ({ default: m.SourceLookup })))
 
 export interface ComposerProps {
   value: string
@@ -42,6 +45,8 @@ export function Composer({
   onAttach,
 }: ComposerProps) {
   const upload = useRef<HTMLInputElement>(null)
+  const [extras, setExtras] = useState(false)
+  const [lookUp, setLookUp] = useState(false)
   const isComposing = useRef(false)
   const [dragging, setDragging] = useState(false)
   const dragDepth = useRef(0)
@@ -141,9 +146,9 @@ export function Composer({
         />
         <IconButton
           icon="plus"
-          label="上传书籍"
-          onClick={() => upload.current?.click()}
-          disabled={attachDisabled || streaming}
+          label="资料与引用"
+          onClick={() => setExtras(true)}
+          disabled={streaming}
           className="size-11 shrink-0 border border-edge bg-transparent text-secondary"
         />
 
@@ -187,6 +192,13 @@ export function Composer({
           />
         </button>
       </form>
+      {extras && <Sheet open title="资料与引用" onClose={() => setExtras(false)}>
+        <button className="block min-h-11 w-full text-left" onClick={()=>{setExtras(false);setLookUp(true)}}>查找论文出处</button>
+        {!attachDisabled && <button className="block min-h-11 w-full text-left" onClick={()=>{setExtras(false);upload.current?.click()}}>打开已有 EPUB</button>}
+      </Sheet>}
+      {lookUp && <Suspense fallback={null}><SourceLookup onClose={()=>setLookUp(false)} onUse={note=>{
+        onChange(value ? value + '\n\n' + note : note);setLookUp(false);field.current?.focus()
+      }}/></Suspense>}
     </div>
   )
 }
