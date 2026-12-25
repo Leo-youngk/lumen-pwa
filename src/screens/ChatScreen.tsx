@@ -392,6 +392,7 @@ export function ChatScreen({
       )}
 
       <Composer
+        key={conversationKey}
         inputRef={input}
         value={draft}
         onChange={setDraft}

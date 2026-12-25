@@ -21,7 +21,7 @@ export function SourceLookup({onClose,onUse}:{onClose:()=>void;onUse:(text:strin
   }
   return <Sheet open title="查找论文出处" onClose={onClose} size="tall">
     <p className="mb-3 text-[13px] leading-relaxed text-secondary">只把你在这里填写的关键词发给 Crossref，不发送聊天和记忆。结果是书目，不代表已核验论文结论。</p>
-    <form className="flex gap-2" onSubmit={e=>{e.preventDefault();void search()}}>
+    <form className="flex gap-2" onSubmit={e=>{e.preventDefault();e.stopPropagation();void search()}}>
       <input aria-label="公开检索词" maxLength={180} className="min-w-0 flex-1 rounded-xl bg-field px-3 py-2 text-[16px]" value={query} onChange={e=>setQuery(e.target.value)} placeholder="公开论文题名、关键词或 DOI" />
       <button className="rounded-xl bg-brand px-3 py-2 text-brand-contrast disabled:opacity-50" disabled={busy||query.trim().length<2}>{busy?'查询中':'查询'}</button>
     </form>
@@ -29,6 +29,6 @@ export function SourceLookup({onClose,onUse}:{onClose:()=>void;onUse:(text:strin
     <ul>{rows.map(s=><li key={s.doi} className="border-b border-edge py-3">
       <a href={sourceLink(s.doi)} target="_blank" rel="noopener noreferrer" className="text-[15px] font-semibold underline">{s.title}</a>
       <p className="text-[12px] text-secondary">{[s.author,s.year,s.venue].filter(Boolean).join(' · ')}</p>
-      <button className="mt-2 min-h-11 text-brand" onClick={()=>onUse(sourceNote(s))}>把出处加到草稿</button></li>)}</ul>
+      <button type="button" className="mt-2 min-h-11 text-brand" onClick={()=>onUse(sourceNote(s))}>把出处加到草稿</button></li>)}</ul>
   </Sheet>
 }
