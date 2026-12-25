@@ -8,6 +8,7 @@ import { MathBlock } from './Math'
 import { MathErrorBoundary } from './MathErrorBoundary'
 import { GenerativeBlock } from './GenerativeBlock'
 import { parseUiBlock } from '@/lib/generative'
+import { prepareMath } from '@/lib/mathProse'
 import { prepareIuiFences } from '@/lib/iuiStorage'
 import type { ThemeName } from '@/lib/store'
 
@@ -227,59 +228,6 @@ const components = {
 
 const urlTransform: NonNullable<StreamdownProps['urlTransform']> = (url, key) =>
   (key === 'href' ? /^(https?:|mailto:|#)/i : /^https?:/i).test(url) ? url : ''
-
-/**
- * Normalise LaTeX delimiters that models emit but remark-math does not accept,
- * and escape a leading `$` before a number so `$100 降到 $85` is never read as
- * maths.
- *
- * This walks the string once. The previous version built a full mdast tree on
- * every render just to find code ranges, which is O(n) tree allocation per
- * streamed chunk — the single most expensive thing in the answer pipeline.
- */
-export function prepareMath(source: string): string {
-  if (!/\$|\\[[(]/.test(source)) return source
-
-  const lines = source.split('\n')
-  const out: string[] = []
-  let fence: string | null = null
-
-  for (const line of lines) {
-    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
-    if (fenceMatch) {
-      const char = fenceMatch[1]![0]!
-      if (!fence) fence = char
-      else if (char === fence) fence = null
-      out.push(line)
-      continue
-    }
-    if (fence) {
-      out.push(line)
-      continue
-    }
-    out.push(prepareMathLine(line))
-  }
-
-  return out.join('\n').replace(/\\\[([\s\S]+?)\\\]/g, (_, body: string) => `$$\n${body.trim()}\n$$`)
-}
-
-/** Only the parts of a line outside `inline code` are rewritten. */
-function prepareMathLine(line: string): string {
-  if (!/\$|\\[()]/.test(line)) return line
-  return line
-    .split(/(`+[^`]*`+)/g)
-    .map((part, index) => {
-      // Odd indexes are the code spans kept by the capture group.
-      if (index % 2 === 1) return part
-      return part
-        .replace(/\\\((.+?)\\\)/g, (_, body: string) => `$${body.trim()}$`)
-        // A lone `$$…$$` in the middle of a line is inline maths, not a block.
-        .replace(/\$\$([^\n$]+?)\$\$/g, (_, body: string) => `$${body.trim()}$`)
-        // `$100` at the start of a run is a price, not a formula opener.
-        .replace(/(^|[^\\$\w])\$(\d)/g, (_, lead: string, digit: string) => `${lead}\\$${digit}`)
-    })
-    .join('')
-}
 
 // The same string is often rendered twice in a row (setting a value, then a
 // re-render from a parent). Keep one entry so that is free.

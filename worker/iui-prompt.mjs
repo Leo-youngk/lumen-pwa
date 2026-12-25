@@ -92,4 +92,3 @@ export function mergeSystemPrompt(baseSystem, mode) {
   if (!base) return extra
   return `${base}\n\n${extra}`
 }
-

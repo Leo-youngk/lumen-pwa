@@ -47,4 +47,14 @@ test('duplicate experiments have distinct stable render ids; ordinary code never
   assert.ok(source.includes(ordinary))
   assert.ok(!draft.includes(prefix))
 })
-
+test('LaTeX normalization cannot change fenced source, inline code, or streaming examples', async () => {
+  const {prepareMath} = await load('src/lib/mathProse.ts')
+  const q = String.fromCharCode(96), f = q.repeat(4)
+  const literal = String.fromCharCode(92)+'[x^2'+String.fromCharCode(92)+']'
+  const code = [f+'markdown',q.repeat(3)+'tex',literal+' $19',q.repeat(3),f].join('\n')
+  const after = ['正文：', literal].join('\n')
+  const inline = q + literal + ' $7' + q
+  assert.equal(prepareMath(code+'\n'+inline+'\n'+after),code+'\n'+inline+'\n正文：\n$$\nx^2\n$$')
+  assert.equal(prepareMath(code.slice(0,-4)),code.slice(0,-4))
+  assert.equal(prepareMath('示例：'+q.repeat(2)+'a '+q+literal+q+' b'+q.repeat(2)), '示例：'+q.repeat(2)+'a '+q+literal+q+' b'+q.repeat(2))
+})
