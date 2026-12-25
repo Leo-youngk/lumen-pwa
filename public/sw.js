@@ -23,9 +23,14 @@ self.addEventListener('install', event => {
     caches
       .open(VERSION)
       .then(cache => cache.addAll([...SHELL, ...IMPORT_ASSETS]))
-      .then(() => self.skipWaiting())
-      .catch(() => self.skipWaiting()),
+      .catch(() => {}),
   )
+})
+
+self.addEventListener('message', event => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    void self.skipWaiting()
+  }
 })
 
 self.addEventListener('activate', event => {

@@ -11,6 +11,7 @@ import { isPinned, newId, putBook, saveConversations, sortConversations, type Bo
 import { useLumen } from '@/state/LumenContext'
 import { useTheme, useViewport } from '@/lib/viewport'
 import { useServiceWorker } from '@/lib/useServiceWorker'
+import { UpdateBanner } from '@/components/UpdateBanner'
 import { cn } from '@/lib/cn'
 import { clearChatDraft } from '@/hooks/useChatDraft'
 
@@ -54,7 +55,8 @@ export function App() {
 
   useViewport()
   useTheme(settings.theme)
-  useServiceWorker(status === 'checking' || streaming || uploading, () => saveConversations(conversations))
+  const busy = status === 'checking' || streaming || uploading
+  const appUpdate = useServiceWorker(busy, () => saveConversations(conversations))
   useEffect(() => {
     if (status === 'authenticated') prepareEpubImporter()
   }, [status])
@@ -136,6 +138,16 @@ export function App() {
   if (status === 'unavailable') {
     return (
       <div className="app-frame grid place-items-center px-6 text-center">
+        <UpdateBanner
+          available={appUpdate.available}
+          dismissed={appUpdate.dismissed}
+          busy={busy}
+          updating={appUpdate.updating}
+          notice={appUpdate.notice}
+          onUpdate={() => void appUpdate.applyUpdate()}
+          onDismiss={appUpdate.dismissUpdate}
+          className="top-4"
+        />
         <div>
           <h1 className="text-[20px] font-semibold">暂时无法连接 Lumen</h1>
           <p className="mt-2 text-[15px] text-secondary">请检查网络连接，或稍后重试。</p>
@@ -154,6 +166,16 @@ export function App() {
   if (status === 'unauthenticated') {
     return (
       <div className="app-frame">
+        <UpdateBanner
+          available={appUpdate.available}
+          dismissed={appUpdate.dismissed}
+          busy={busy}
+          updating={appUpdate.updating}
+          notice={appUpdate.notice}
+          onUpdate={() => void appUpdate.applyUpdate()}
+          onDismiss={appUpdate.dismissUpdate}
+          className="top-4"
+        />
         <div className="app-panel">
           <SignInScreen />
         </div>
@@ -164,9 +186,19 @@ export function App() {
   return (
     <div className="app-frame">
       <div className="app-panel flex">
-        <Sidebar route={route} onNavigate={navigate} onOpen={openChat} onNew={newConversation} />
+        <Sidebar route={route} hasUpdate={appUpdate.available} onNavigate={navigate} onOpen={openChat} onNew={newConversation} />
 
         <main className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden">
+          <UpdateBanner
+            available={appUpdate.available}
+            dismissed={appUpdate.dismissed}
+            busy={busy}
+            updating={appUpdate.updating}
+            notice={appUpdate.notice}
+            onUpdate={() => void appUpdate.applyUpdate()}
+            onDismiss={appUpdate.dismissUpdate}
+            className="top-14"
+          />
           <Activity mode={route === 'home' || route === 'chat' ? 'visible' : 'hidden'}>
             <ChatScreen
               key={homeKey}
@@ -199,6 +231,8 @@ export function App() {
                 onBack={() => navigate(settingsReturn.current)}
                 onOpenModels={() => setModels(true)}
                 onOpenUsage={() => navigate('usage')}
+                appUpdate={appUpdate}
+                updateBusy={busy}
               />
             </Suspense>
           ) : null}
@@ -375,11 +409,13 @@ function ScreenFallback({ label }: { label: string }) {
  */
 function Sidebar({
   route,
+  hasUpdate,
   onNavigate,
   onOpen,
   onNew,
 }: {
   route: Route
+  hasUpdate?: boolean
   onNavigate: (route: Route) => void
   onOpen: (id: string) => void
   onNew: () => void
@@ -441,7 +477,8 @@ function Sidebar({
           用量与性能
         </SidebarLink>
         <SidebarLink active={route === 'settings'} onClick={() => onNavigate('settings')}>
-          设置
+          <span>设置</span>
+          {hasUpdate ? <span aria-label="有新版本" className="ml-auto size-2 rounded-full bg-(--color-action)" /> : null}
         </SidebarLink>
       </div>
     </aside>

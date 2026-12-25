@@ -8,6 +8,7 @@ import type { ThemeName } from '@/lib/store'
 import { ProviderSheet } from '@/screens/ProviderSheet'
 import { maskKey } from '@/lib/providers'
 import { clearNoteCache, noteCacheStats } from '@/lib/readingCache'
+import type { ServiceWorkerUpdate } from '@/lib/useServiceWorker'
 
 const THEMES: { value: ThemeName; label: string }[] = [
   { value: 'light', label: '浅色' },
@@ -20,10 +21,14 @@ export function SettingsScreen({
   onBack,
   onOpenModels,
   onOpenUsage,
+  appUpdate,
+  updateBusy = false,
 }: {
   onBack: () => void
   onOpenModels: () => void
   onOpenUsage: () => void
+  appUpdate?: ServiceWorkerUpdate
+  updateBusy?: boolean
 }) {
   const { settings, updateSettings, resetSettings, usage, model, modelLabel, modelStatus, refreshModels, providers, activeProvider } =
     useLumen()
@@ -183,6 +188,30 @@ export function SettingsScreen({
                 chevron
               />
               <Row icon="sliders" tone="orange" label="恢复默认外观" onClick={resetSettings} />
+            </List>
+
+            <List header="应用">
+              {appUpdate?.available ? (
+                <Row
+                  icon="refresh"
+                  tone="blue"
+                  label="发现新版本"
+                  detail={appUpdate.notice || (updateBusy ? '请等待当前回复或导入完成后更新' : '点击立即保存对话并切换到最新版本')}
+                  value={appUpdate.updating ? '更新中…' : '立即更新'}
+                  onClick={() => {
+                    if (!updateBusy && !appUpdate.updating) void appUpdate.applyUpdate()
+                  }}
+                />
+              ) : (
+                <Row
+                  icon="refresh"
+                  label="检查更新"
+                  detail={appUpdate?.notice || (appUpdate?.supported ? '检测到新版本后会在顶部显示更新按钮' : '仅正式构建启用离线缓存与更新检测')}
+                  value={appUpdate?.checking ? '检查中…' : import.meta.env.VITE_APP_VERSION}
+                  onClick={appUpdate?.supported ? () => void appUpdate.checkForUpdate() : undefined}
+                  chevron={Boolean(appUpdate?.supported)}
+                />
+              )}
             </List>
 
             <p className="px-2 pb-8 text-center text-[12.5px] text-quiet">Lumen · 版本 {import.meta.env.VITE_APP_VERSION}</p>

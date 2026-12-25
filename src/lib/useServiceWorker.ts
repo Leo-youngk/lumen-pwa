@@ -1,74 +1,64 @@
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { createServiceWorkerUpdater, type ServiceWorkerUpdater, type UpdateState } from './swUpdate'
+
+export interface ServiceWorkerUpdate extends UpdateState {
+  supported: boolean
+  checkForUpdate: () => Promise<boolean>
+  applyUpdate: () => Promise<void>
+  dismissUpdate: () => void
+}
+
+const INITIAL_STATE: UpdateState = {
+  available: false,
+  dismissed: false,
+  checking: false,
+  updating: false,
+  notice: '',
+}
 
 /**
  * Register the service worker in production builds only. In development a
  * cached shell hides HMR updates, so registration is skipped there.
  */
-export function useServiceWorker(busy: boolean, beforeReload: () => Promise<void>): void {
+export function useServiceWorker(busy: boolean, beforeReload: () => Promise<void>): ServiceWorkerUpdate {
+  const supported = import.meta.env.PROD && typeof navigator !== 'undefined' && 'serviceWorker' in navigator
   const busyRef = useRef(busy)
   busyRef.current = busy
   const beforeReloadRef = useRef(beforeReload)
   beforeReloadRef.current = beforeReload
+  const updaterRef = useRef<ServiceWorkerUpdater | null>(null)
+  const [state, setState] = useState<UpdateState>(INITIAL_STATE)
 
   useEffect(() => {
-    if (!import.meta.env.PROD) return
-    if (!('serviceWorker' in navigator)) return
-
-    let registration: ServiceWorkerRegistration | undefined
-    let disposed = false
-    let controlled = Boolean(navigator.serviceWorker.controller)
-    let pending = false
-    let refreshing = false
-    const canRefresh = () => {
-      if (disposed || !pending || busyRef.current || document.visibilityState !== 'hidden') return false
-      const focused = document.activeElement
-      if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) return false
-      if (document.querySelector('dialog[open], [contenteditable="true"], [aria-label="已引用的回答片段"]')) return false
-      return !Array.from(document.querySelectorAll('textarea')).some(field => field.value.length > 0)
-    }
-    const refreshWhenSafe = async () => {
-      if (refreshing || !canRefresh()) return
-      refreshing = true
-      try {
-        await beforeReloadRef.current()
-        if (canRefresh()) window.location.reload()
-      } catch {
-        // Keep the current page if saving before an update fails.
-      } finally {
-        refreshing = false
-      }
-    }
-    const checkForUpdate = () => {
-      if (document.visibilityState !== 'visible') return
-      void registration?.update().catch(() => {})
-    }
-    const onVisibilityChange = () => {
-      checkForUpdate()
-      void refreshWhenSafe()
-    }
-    const onControllerChange = () => {
-      // The first install takes control of an already current page.
-      pending = controlled
-      controlled = true
-      void refreshWhenSafe()
-    }
-
-    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange)
-    document.addEventListener('visibilitychange', onVisibilityChange)
-    const interval = window.setInterval(checkForUpdate, 30 * 60_000)
-    void navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
-      .then(result => {
-        if (!disposed) registration = result
-      })
-      .catch(() => {
-        // Registration and update failures must leave the current session usable.
-      })
-
+    if (!supported) return
+    const updater = createServiceWorkerUpdater({
+      container: navigator.serviceWorker,
+      doc: document,
+      isBusy: () => busyRef.current,
+      beforeReload: () => beforeReloadRef.current(),
+      reload: () => window.location.reload(),
+    })
+    updaterRef.current = updater
+    const unsubscribe = updater.subscribe(setState)
+    updater.start()
     return () => {
-      disposed = true
-      window.clearInterval(interval)
-      navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange)
-      document.removeEventListener('visibilitychange', onVisibilityChange)
+      unsubscribe()
+      updater.dispose()
+      updaterRef.current = null
     }
+  }, [supported])
+
+  const checkForUpdate = useCallback(() => updaterRef.current?.checkForUpdate() ?? Promise.resolve(false), [])
+  const applyUpdate = useCallback(() => updaterRef.current?.applyUpdate() ?? Promise.resolve(), [])
+  const dismissUpdate = useCallback(() => {
+    updaterRef.current?.dismissUpdate()
   }, [])
+
+  return {
+    ...state,
+    supported,
+    checkForUpdate,
+    applyUpdate,
+    dismissUpdate,
+  }
 }
