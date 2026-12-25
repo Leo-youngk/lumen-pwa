@@ -35,7 +35,8 @@ export async function replay(request:Requester,id:string,onEvent:(e:ChatEvent)=>
         if(!Number.isSafeInteger(seq)||seq!==cursor+1)throw new RunError('恢复记录不连续。','invalid_journal',502,true)
         let event
         try{event=JSON.parse(frame.data)}catch{throw new RunError('恢复记录无效。','invalid_journal',502,true)}
-        if(!event||!['text','error','done'].includes(event.type)||event.type==='text'&&typeof event.text!=='string'){
+        if(!event||!['text','reasoning','research','sources','usage','error','done'].includes(event.type)||
+          (event.type==='text'||event.type==='reasoning')&&typeof event.text!=='string'){
           throw new RunError('恢复记录无效。','invalid_journal',502,true)
         }
         cursor=seq;failures=0;onEvent(event)

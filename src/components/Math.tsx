@@ -1,42 +1,43 @@
-import { memo, useEffect, useState } from 'react'
-import { ensureMath } from '@/lib/math'
+import { memo, useEffect, useMemo, useState } from 'react'
+import { ensureMath, getLoadedMath, type KatexApi } from '@/lib/math'
 import { cn } from '@/lib/cn'
+
+function renderKatex(katex: KatexApi | null, tex: string, display: boolean): string | null {
+  if (!katex) return null
+  try {
+    return katex.renderToString(tex, {
+      displayMode: display,
+      throwOnError: false,
+      strict: false,
+      trust: false,
+      output: 'htmlAndMathml',
+    })
+  } catch {
+    return null
+  }
+}
 
 /**
  * Render one formula.
  *
- * The component renders the raw TeX until KaTeX resolves, so a message with
- * math does not flash an empty gap while the chunk downloads. If the chunk or
- * the expression fails, the TeX is left visible rather than replaced by an
- * error box — a readable `\frac{a}{b}` beats a red message mid-answer.
+ * Once KaTeX is loaded in memory, formulas render synchronously on first mount
+ * so streaming answers never flash raw TeX or shift height between frames.
  */
 export const MathBlock = memo(function MathBlock({ tex, display }: { tex: string; display: boolean }) {
-  const [rendered, setRendered] = useState<{ tex: string; display: boolean; html: string } | null>(null)
+  const [katex, setKatex] = useState<KatexApi | null>(() => getLoadedMath())
 
   useEffect(() => {
+    if (katex) return
     let cancelled = false
-    void ensureMath().then(katex => {
-      if (cancelled) return
-      if (!katex) return
-      try {
-        const html = katex.renderToString(tex, {
-          displayMode: display,
-          throwOnError: false,
-          strict: false,
-          trust: false,
-          output: 'htmlAndMathml',
-        })
-        setRendered({ tex, display, html })
-      } catch {
-        // The readable TeX fallback stays in place.
-      }
+    void ensureMath().then(mod => {
+      if (!cancelled && mod) setKatex(() => mod)
     })
     return () => {
       cancelled = true
     }
-  }, [tex, display])
+  }, [katex])
 
-  const html = rendered?.tex === tex && rendered.display === display ? rendered.html : null
+  const html = useMemo(() => renderKatex(katex, tex, display), [katex, tex, display])
   if (!html) {
     return (
       <code

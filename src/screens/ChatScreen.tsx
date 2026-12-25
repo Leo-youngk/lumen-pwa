@@ -151,17 +151,30 @@ export function ChatScreen({
           ? '连接暂时中断，正在重试…'
           : readingProgress?.stage === 'answer' ? '正在等待模型回答…' : ''
 
+  const programmaticScroll = useRef(false)
+  const lastScrollTop = useRef(0)
+  const touchStartY = useRef<number | null>(null)
+
   // The keyboard, draft, and streamed Markdown can all resize the feed.
   useLayoutEffect(() => {
     const node = feed.current
     const content = transcript.current
     if (!node || !content) return
     const releaseAnchor = () => { pinnedAnchor.current = undefined }
+    const pinToBottom = () => {
+      const bottom = Math.max(0, node.scrollHeight - node.clientHeight)
+      if (Math.abs(node.scrollTop - bottom) > 1) {
+        programmaticScroll.current = true
+        node.scrollTop = bottom
+        lastScrollTop.current = node.scrollTop
+        // Clear guard on next microtask/frame after the native scroll event fires.
+        queueMicrotask(() => { programmaticScroll.current = false })
+      }
+    }
     const followLatest = () => {
       if (pinnedAnchor.current) { restoreAnchor(node, pinnedAnchor.current); return }
       if (!stick.current) return
-      const bottom = node.scrollHeight - node.clientHeight
-      if (Math.abs(node.scrollTop - bottom) > 1) node.scrollTop = bottom
+      pinToBottom()
     }
     if (node.dataset.conversation !== String(conversationKey)) {
       releaseAnchor()
@@ -169,24 +182,41 @@ export function ChatScreen({
       stick.current = pending.current?.bottom ?? !pending.current
     }
     followLatest()
-    let frame = 0
     const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(followLatest)
+      // Pin synchronously when auto-following so streamed lines never overshoot
+      // past the bottom edge for 1 frame and snap back.
+      followLatest()
     })
+    const onWheel = (event: WheelEvent) => {
+      releaseAnchor()
+      if (event.deltaY < -2) stick.current = false
+    }
+    const onTouchStart = (event: TouchEvent) => {
+      releaseAnchor()
+      touchStartY.current = event.touches[0]?.clientY ?? null
+    }
+    const onTouchMove = (event: TouchEvent) => {
+      const startY = touchStartY.current
+      const curY = event.touches[0]?.clientY
+      if (startY !== null && curY !== undefined && curY - startY > 8) {
+        // Finger dragging down -> scrolling upward toward older content.
+        stick.current = false
+      }
+    }
     node.addEventListener('pointerdown', releaseAnchor, { passive: true })
-    node.addEventListener('touchstart', releaseAnchor, { passive: true })
-    node.addEventListener('wheel', releaseAnchor, { passive: true })
+    node.addEventListener('touchstart', onTouchStart, { passive: true })
+    node.addEventListener('touchmove', onTouchMove, { passive: true })
+    node.addEventListener('wheel', onWheel, { passive: true })
     node.addEventListener('keydown', releaseAnchor)
     observer.observe(node)
     observer.observe(content)
     return () => {
       node.removeEventListener('pointerdown', releaseAnchor)
-      node.removeEventListener('touchstart', releaseAnchor)
-      node.removeEventListener('wheel', releaseAnchor)
+      node.removeEventListener('touchstart', onTouchStart)
+      node.removeEventListener('touchmove', onTouchMove)
+      node.removeEventListener('wheel', onWheel)
       node.removeEventListener('keydown', releaseAnchor)
       observer.disconnect()
-      cancelAnimationFrame(frame)
     }
   }, [conversationKey])
 
@@ -217,12 +247,21 @@ export function ChatScreen({
   const onScroll = useCallback(() => {
     const node = feed.current
     if (!node) return
-    const distance = node.scrollHeight - node.scrollTop - node.clientHeight
+    const curTop = node.scrollTop
+    const scrolledUp = curTop < lastScrollTop.current - 4
+    lastScrollTop.current = curTop
+    if (programmaticScroll.current) {
+      setBelowFold(false)
+      return
+    }
+    const distance = node.scrollHeight - curTop - node.clientHeight
     const sel = window.getSelection()
     const selecting = !!sel && !sel.isCollapsed && node.contains(sel.anchorNode)
-    const follow = !selecting && !newerCount && distance < 90
+    // A sudden streamed chunk burst can briefly grow distance > 90px before ResizeObserver pins it;
+    // only detach auto-follow when the user actually scrolled up or is selecting text.
+    const follow = !selecting && !newerCount && (scrolledUp ? distance < 24 : stick.current || distance < 72)
     stick.current = follow
-    setBelowFold(Boolean(newerCount) || distance > 180)
+    setBelowFold(Boolean(newerCount) || (!follow && distance > 180))
     // Only coordinates/IDs, bounded and in memory; never send scroll data upstream.
     const cache = positions.current
     if (!cache.has(conversationKey) && cache.size >= 32) cache.delete(cache.keys().next().value!)
@@ -230,7 +269,7 @@ export function ChatScreen({
     // WebKit does not always apply native scroll anchoring when lazy Markdown
     // replaces skeletons above the viewport. Keep the item, not the old pixel.
     pinnedAnchor.current = anchor
-    cache.set(conversationKey, { start: pageStart, top: node.scrollTop, stick: follow, anchor })
+    cache.set(conversationKey, { start: pageStart, top: curTop, stick: follow, anchor })
   }, [conversationKey, newerCount, pageStart])
 
   function goToTail() {
@@ -240,7 +279,12 @@ export function ChatScreen({
     setPageStart(null)
     stick.current = true
     setBelowFold(false)
-    if (node) node.scrollTop = node.scrollHeight
+    if (node) {
+      programmaticScroll.current = true
+      node.scrollTop = node.scrollHeight
+      lastScrollTop.current = node.scrollTop
+      queueMicrotask(() => { programmaticScroll.current = false })
+    }
   }
 
   useLayoutEffect(() => {
@@ -254,7 +298,10 @@ export function ChatScreen({
       restoreAnchor(node, pinnedAnchor.current)
     } else {
       stick.current = Boolean(move.bottom) && !newerCount
+      programmaticScroll.current = true
       node.scrollTop = move.bottom ? node.scrollHeight : move.top ?? 0
+      lastScrollTop.current = node.scrollTop
+      queueMicrotask(() => { programmaticScroll.current = false })
     }
     onScroll()
   }, [conversationKey, wantedJump, pageStart, onScroll])

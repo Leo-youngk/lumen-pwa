@@ -24,9 +24,10 @@ import { cn } from '@/lib/cn'
  * its previous values and only the probe result is recorded.
  */
 export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { providers, activeProvider, selectProvider, saveProvider, removeProvider, listProviderModels, testProvider } = useLumen()
+  const { providers, activeProvider, acpAvailable, selectProvider, saveProvider, removeProvider, listProviderModels, testProvider } = useLumen()
   const [editing, setEditing] = useState<ProviderProfile | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<ProviderProfile | null>(null)
+  const hasAcpProfile = providers.some(profile => profile.kind === 'antigravity-acp')
 
   function startNew() {
     setEditing({
@@ -38,6 +39,22 @@ export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () =>
       updatedAt: Date.now(),
       enabled: true,
     })
+  }
+
+  function addAntigravityProfile() {
+    const profile: ProviderProfile = {
+      id: newProviderId(),
+      name: 'Antigravity 官方 ACP',
+      baseUrl: '',
+      apiKey: '',
+      protocol: 'auto',
+      kind: 'antigravity-acp',
+      updatedAt: Date.now(),
+      enabled: true,
+    }
+    saveProvider(profile)
+    selectProvider(profile.id)
+    onClose()
   }
 
   return (
@@ -57,9 +74,9 @@ export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () =>
                   <div key={profile.id}>
                     <Row
                       icon="provider"
-                      label={profile.name || describeBaseUrl(providerEndpoint(profile.baseUrl, profile.protocol))}
+                      label={profile.name || describeBaseUrl(providerEndpoint(profile.baseUrl, profile.protocol), profile.kind)}
                       detail={[
-                        describeBaseUrl(providerEndpoint(profile.baseUrl, profile.protocol)),
+                        describeBaseUrl(providerEndpoint(profile.baseUrl, profile.protocol), profile.kind),
                         profile.probe ? (profile.probe.ok ? `${profile.probe.modelCount} 个模型` : '上次测试失败') : '尚未测试',
                       ].join(' · ')}
                       value={active ? '使用中' : undefined}
@@ -70,15 +87,21 @@ export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () =>
                       }}
                     />
                     <div className="flex items-center gap-2 px-4 pb-2.5 text-[13px]">
-                      <span className="text-quiet">{maskKey(profile.apiKey) || '使用服务端密钥'}</span>
+                      <span className="text-quiet">
+                        {profile.kind === 'antigravity-acp'
+                          ? '服务端官方会话'
+                          : maskKey(profile.apiKey) || '使用服务端密钥'}
+                      </span>
                       <span className="flex-1" />
-                      <button
-                        type="button"
-                        onClick={() => setEditing(profile)}
-                        className="rounded-md px-2 py-1 text-brand active:opacity-60"
-                      >
-                        编辑
-                      </button>
+                      {profile.kind !== 'antigravity-acp' ? (
+                        <button
+                          type="button"
+                          onClick={() => setEditing(profile)}
+                          className="rounded-md px-2 py-1 text-brand active:opacity-60"
+                        >
+                          编辑
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         onClick={() => setConfirmDelete(profile)}
@@ -94,6 +117,18 @@ export function ProviderSheet({ open, onClose }: { open: boolean; onClose: () =>
           ) : (
             <p className="px-4 py-6 text-center text-[14px] text-quiet">还没有配置模型服务</p>
           )}
+
+          {acpAvailable && !hasAcpProfile ? (
+            <div className="mx-4 mb-3">
+              <button
+                type="button"
+                onClick={addAntigravityProfile}
+                className="w-full rounded-[12px] bg-surface py-3 text-[14px] font-medium text-brand active:opacity-70"
+              >
+                添加 Antigravity 官方 ACP
+              </button>
+            </div>
+          ) : null}
 
           <p className="px-4 text-[12.5px] leading-relaxed text-quiet">
             Lumen 的 Worker 只接受 https:// 公网地址，无法访问本机或内网服务。删除服务不会删除已有对话。

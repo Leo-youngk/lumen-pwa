@@ -6,17 +6,24 @@
  * a message actually contains math, and every component waits on the same
  * promise so the chunk is fetched once.
  *
+ * Once loaded, `getLoadedMath()` returns KaTeX synchronously so newly mounted
+ * formulas during streaming never flash raw TeX or trigger a 1-frame layout jump.
  */
 
 type KatexModule = typeof import('katex')
 
 /** The shape KaTeX actually exports at runtime (`default` is the API object). */
-interface KatexApi {
+export interface KatexApi {
   renderToString: (tex: string, options?: Record<string, unknown>) => string
 }
 
 let pending: Promise<KatexApi | null> | null = null
 let loaded: KatexApi | null = null
+
+/** Synchronous accessor once KaTeX has finished loading. */
+export function getLoadedMath(): KatexApi | null {
+  return loaded
+}
 
 /** Load KaTeX once. Resolves to null when the chunk cannot be fetched. */
 export function ensureMath(): Promise<KatexApi | null> {

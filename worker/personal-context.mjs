@@ -32,7 +32,7 @@ export async function applyPersonalContext(messages, context, model, base) {
 
 /** Pin the actual configured private ACP destination, not merely a vendor name. */
 export function acpMemoryBase(env) {
-  if (env.LUMEN_BACKEND !== 'antigravity' || typeof env.LUMEN_ACP_TOKEN !== 'string' || env.LUMEN_ACP_TOKEN.length < 32) return null
+  if (typeof env.LUMEN_ACP_TOKEN !== 'string' || env.LUMEN_ACP_TOKEN.length < 32 || !env.LUMEN_ACP_ORIGIN) return null
   try {
     const url = new URL(env.LUMEN_ACP_ORIGIN)
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') return null
