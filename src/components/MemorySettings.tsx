@@ -39,13 +39,14 @@ export function MemoryEditor({open,onClose,existing,seed,onSaved}: {open:boolean
 }
 
 export function MemorySettings() {
-  const {model, activeProvider, settings} = useLumen()
+  const {model, activeProvider, settings, conversations} = useLumen()
   const scope = activeProvider?.id ?? 'legacy'
   const [open,setOpen] = useState(false)
   const [editor,setEditor] = useState<Memory|'new'|null>(null)
   const [vault,setVault] = useState<ReturnType<typeof loadVault>|null>(null)
   const [error,setError] = useState('')
   const [target,setTarget] = useState<{origin:string;fingerprint:string}|null>(null)
+  const [sourceEntry,setSourceEntry] = useState<string|null>(null)
   const [toRemove,setToRemove] = useState<string|null>(null)
   const reload = useCallback(()=>{
     try { setVault(loadVault());setError('') } catch { setVault(null);setError('本机记忆不可读取；不会覆盖或发送原有数据。') }
@@ -85,6 +86,8 @@ export function MemorySettings() {
           <p className="text-[16px] font-medium">{e.topic} <small className="text-quiet">{KINDS[e.kind]}</small></p>
           <p className="whitespace-pre-wrap break-words text-[15px]">{e.note}</p>
           <p className="text-[12px] text-quiet">{e.source ? '对话摘记' : '手动记录'} · {new Date(e.updatedAt).toLocaleDateString()}{stale(e)? ' · 已过期，不参与召回':''}</p>
+          {e.source && <button type="button" className={btn} aria-expanded={sourceEntry===e.id} onClick={()=>setSourceEntry(sourceEntry===e.id?null:e.id)}>查看来源</button>}
+          {sourceEntry===e.id && e.source && <p className="whitespace-pre-wrap break-words text-[13px] text-secondary">{conversations.find(c=>c.id===e.source!.conversationId)?.messages.find(m=>m.id===e.source!.messageId && m.role==='user')?.content.slice(0,360) || '原发言已不在本机对话中。可单独删除这条记忆。'}</p>}
           <button type="button" className={btn} onClick={()=>setEditor(e)}>修改</button><button type="button" className={btn} onClick={()=>{if(toRemove!==e.id){setToRemove(e.id);return} void update(v=>({...v,entries:v.entries.filter(i=>i.id!==e.id)}));setToRemove(null)}}>{toRemove===e.id?'确认删除':'删除'}</button>
         </div>)}
         {error && <p role="alert">{error}</p>}

@@ -191,13 +191,13 @@ const numeric = value => Number.isSafeInteger(value) && value >= 0 ? value : und
 
 export function usageEvent(usage) {
   if (!usage) return null
-  const input = usage.input ?? 0
-  const output = usage.output ?? 0
+  const { input, output } = usage
+  const total = usage.total ?? (input !== undefined && output !== undefined ? input+output : undefined)
   return {
     type: 'usage',
-    input,
-    output,
-    total: usage.total ?? input + output,
+    ...(input !== undefined ? {input} : {}),
+    ...(output !== undefined ? {output} : {}),
+    ...(total !== undefined ? {total} : {}),
     // Extra fields are additive: an older client that only reads input/output/
     // total keeps working, a newer one can separate cache and reasoning tokens.
     ...typeof usage.cacheReadInput === 'number' ? { cacheReadInput: usage.cacheReadInput } : {},

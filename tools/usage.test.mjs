@@ -102,3 +102,10 @@ test('a protocol without a cache field simply omits it', () => {
   assert.equal('cacheReadInput' in event, false)
   assert.equal(event.input, 10)
 })
+
+test('total-only usage never fabricates prompt or output counts',()=>{
+  const ev=usageEvent(parseProviderUsage({usage:{total_tokens:7}},null,'/chat/completions'))
+  assert.equal(ev.total,7)
+  assert.ok(!('input' in ev) && !('output' in ev))
+  assert.deepEqual(usageEvent({input:2}),{type:'usage',input:2})
+})

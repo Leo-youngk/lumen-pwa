@@ -16,6 +16,32 @@ function answerContainer(node: Node | null) {
 /** Old messages are paged in rather than all mounted at once. */
 const PAGE_SIZE = 60
 
+type ReadingAnchor = { id: string; inset: number }
+
+// At most 60 messages in the DOM. Binary search finds the first visible item
+// without walking/forcing layout on every message during a scroll.
+function firstVisibleAnchor(feed: HTMLElement): ReadingAnchor | undefined {
+  const nodes = feed.querySelectorAll<HTMLElement>('[data-message-id]')
+  const top = feed.getBoundingClientRect().top
+  let lo = 0
+  let hi = nodes.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (nodes[mid]!.getBoundingClientRect().bottom <= top) lo = mid + 1
+    else hi = mid
+  }
+  const node = nodes[lo]
+  return node?.dataset.messageId ? { id: node.dataset.messageId, inset: node.getBoundingClientRect().top - top } : undefined
+}
+
+function restoreAnchor(feed: HTMLElement, anchor: ReadingAnchor) {
+  const target = feed.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(anchor.id)}"]`)
+  if (target) {
+    const delta = target.getBoundingClientRect().top - feed.getBoundingClientRect().top - anchor.inset
+    if (Math.abs(delta) > 1) feed.scrollTop += delta
+  }
+}
+
 export interface ChatScreenProps {
   onOpenDrawer: () => void
   onOpenOptions: () => void
@@ -76,11 +102,12 @@ export function ChatScreen({
   const messages = active?.messages ?? []
   // Retain at most one screenful of message *nodes* around a search hit, even
   // in the middle of a very old transcript. null means follow its latest page.
-  const positions = useRef(new Map<string, { start: number | null; top: number; stick: boolean }>())
+  const positions = useRef(new Map<string, { start: number | null; top: number; stick: boolean; anchor?: ReadingAnchor }>())
+  const pinnedAnchor = useRef<ReadingAnchor | undefined>(undefined)
   const wantedJump = jumpMessageId ? `${jumpRequest}:${jumpMessageId}` : ''
   const [windowScope, setWindowScope] = useState({ conversationKey, wantedJump })
   const [pageStart, setPageStart] = useState<number | null>(null)
-  const pending = useRef<{ jump?: string; top?: number; bottom?: boolean } | null>(null)
+  const pending = useRef<{ jump?: string; top?: number; bottom?: boolean; anchor?: ReadingAnchor } | null>(null)
   if (windowScope.conversationKey !== conversationKey || windowScope.wantedJump !== wantedJump) {
     setWindowScope({ conversationKey, wantedJump })
     const hit = jumpMessageId ? messages.findIndex(message => message.id === jumpMessageId) : -1
@@ -90,7 +117,7 @@ export function ChatScreen({
     } else if (windowScope.conversationKey !== conversationKey) {
       const saved = positions.current.get(conversationKey)
       setPageStart(saved?.start ?? null)
-      pending.current = saved && !saved.stick ? { top: saved.top } : { bottom: true }
+      pending.current = saved && !saved.stick ? { top: saved.top, anchor: saved.anchor } : { bottom: true }
     }
   }
   const start = Math.min(pageStart ?? Infinity, Math.max(0, messages.length - PAGE_SIZE))
@@ -129,12 +156,15 @@ export function ChatScreen({
     const node = feed.current
     const content = transcript.current
     if (!node || !content) return
+    const releaseAnchor = () => { pinnedAnchor.current = undefined }
     const followLatest = () => {
+      if (pinnedAnchor.current) { restoreAnchor(node, pinnedAnchor.current); return }
       if (!stick.current) return
       const bottom = node.scrollHeight - node.clientHeight
       if (Math.abs(node.scrollTop - bottom) > 1) node.scrollTop = bottom
     }
     if (node.dataset.conversation !== String(conversationKey)) {
+      releaseAnchor()
       node.dataset.conversation = String(conversationKey)
       stick.current = pending.current?.bottom ?? !pending.current
     }
@@ -144,9 +174,17 @@ export function ChatScreen({
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(followLatest)
     })
+    node.addEventListener('pointerdown', releaseAnchor, { passive: true })
+    node.addEventListener('touchstart', releaseAnchor, { passive: true })
+    node.addEventListener('wheel', releaseAnchor, { passive: true })
+    node.addEventListener('keydown', releaseAnchor)
     observer.observe(node)
     observer.observe(content)
     return () => {
+      node.removeEventListener('pointerdown', releaseAnchor)
+      node.removeEventListener('touchstart', releaseAnchor)
+      node.removeEventListener('wheel', releaseAnchor)
+      node.removeEventListener('keydown', releaseAnchor)
       observer.disconnect()
       cancelAnimationFrame(frame)
     }
@@ -161,6 +199,8 @@ export function ChatScreen({
       const valid = current && !current.isCollapsed && answer && feed.current?.contains(answer)
         && answer === answerContainer(current.focusNode)
       if (valid) {
+        stick.current = false
+        pinnedAnchor.current = undefined
         setSelection(current.toString().trim())
       } else {
         // A touch can dismiss the selection immediately before dispatching its click.
@@ -184,11 +224,12 @@ export function ChatScreen({
     // Only coordinates/IDs, bounded and in memory; never send scroll data upstream.
     const cache = positions.current
     if (!cache.has(conversationKey) && cache.size >= 32) cache.delete(cache.keys().next().value!)
-    cache.set(conversationKey, { start: pageStart, top: node.scrollTop, stick: follow })
+    cache.set(conversationKey, { start: pageStart, top: node.scrollTop, stick: follow, anchor: follow ? undefined : firstVisibleAnchor(node) })
   }, [conversationKey, newerCount, pageStart])
 
   function goToTail() {
     const node = feed.current
+    pinnedAnchor.current = undefined
     pending.current = pageStart !== null ? { bottom: true } : null
     setPageStart(null)
     stick.current = true
@@ -201,10 +242,10 @@ export function ChatScreen({
     const move = pending.current
     if (!node || !move) return
     pending.current = null
-    if (move.jump) {
+    pinnedAnchor.current = move.jump ? { id: move.jump, inset: 12 } : move.anchor
+    if (pinnedAnchor.current) {
       stick.current = false
-      const target = node.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(move.jump)}"]`)
-      if (target) node.scrollTop += target.getBoundingClientRect().top - node.getBoundingClientRect().top - 12
+      restoreAnchor(node, pinnedAnchor.current)
     } else {
       stick.current = Boolean(move.bottom) && !newerCount
       node.scrollTop = move.bottom ? node.scrollHeight : move.top ?? 0

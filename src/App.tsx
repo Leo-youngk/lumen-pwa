@@ -1,4 +1,4 @@
-import { Activity, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
+import { Activity, Suspense, lazy, useCallback, useRef, useState } from 'react'
 import { ChatScreen } from '@/screens/ChatScreen'
 import { SignInScreen } from '@/screens/SignInScreen'
 import { Sheet } from '@/components/Sheet'
@@ -6,7 +6,7 @@ import { ContextSheet } from '@/components/ContextSheet'
 import { SideDrawer } from '@/components/SideDrawer'
 import { List, Row } from '@/components/List'
 import { Icon } from '@/components/Icon'
-import { importEpub, prepareEpubImporter } from '@/lib/epub'
+import { importEpub } from '@/lib/epub'
 import { isPinned, newId, putBook, saveConversations, sortConversations, type BookRecord, type Conversation } from '@/lib/store'
 import { useLumen } from '@/state/LumenContext'
 import { useTheme, useViewport } from '@/lib/viewport'
@@ -60,9 +60,6 @@ export function App() {
   useTheme(settings.theme)
   const busy = status === 'checking' || streaming || uploading
   const appUpdate = useServiceWorker(busy, () => saveConversations(conversations))
-  useEffect(() => {
-    if (status === 'authenticated') prepareEpubImporter()
-  }, [status])
 
   const navigate = useCallback((next: Route) => {
     if ((next === 'settings' || next === 'usage') && route !== 'settings' && route !== 'usage') {
@@ -270,8 +267,8 @@ export function App() {
             type="button"
             onClick={() => {
               if (!pendingDelete) return
-              deleteConversation(pendingDelete.id)
-              if (pendingDelete.id === activeId) navigate('home')
+              const deleted = deleteConversation(pendingDelete.id)
+              if (deleted && pendingDelete.id === activeId) navigate('home')
               setPendingDelete(null)
             }}
             className="w-full rounded-[14px] bg-danger py-3.5 text-center text-[17px] text-white active:opacity-60"
@@ -386,8 +383,7 @@ export function App() {
           <button
             type="button"
             onClick={() => {
-              clearAll()
-              navigate('home')
+              if (clearAll()) navigate('home')
               setOptions(false)
             }}
             className="mx-4 w-[calc(100%-2rem)] py-2 text-center text-[13px] text-quiet active:opacity-50"

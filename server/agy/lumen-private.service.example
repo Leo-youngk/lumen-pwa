@@ -1,0 +1,33 @@
+[Unit]
+Description=Lumen private Antigravity question-and-answer bridge
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=lumen-private
+Group=lumen-private
+Environment=HOME=/var/lib/lumen-private
+Environment=LUMEN_JOURNAL=/var/lib/lumen-private/runs.db
+Environment=PORT=3214
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/lumen-private.env
+WorkingDirectory=/opt/lumen-pwa/server/agy
+ExecStart=/usr/bin/node /opt/lumen-pwa/server/agy/service.mjs
+StateDirectory=lumen-private
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=15
+MemoryMax=896M
+CPUQuota=100%
+[Install]
+WantedBy=multi-user.target

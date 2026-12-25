@@ -156,8 +156,9 @@ export function IntelligentUiBlock({
   useEffect(() => {
     const hidden = () => { if (document.hidden) flush() }
     window.addEventListener('pagehide', flush)
+    window.addEventListener('lumen:flush-iui', flush)
     document.addEventListener('visibilitychange', hidden)
-    return () => { flush(); window.removeEventListener('pagehide', flush); document.removeEventListener('visibilitychange', hidden) }
+    return () => { flush(); window.removeEventListener('lumen:flush-iui', flush); window.removeEventListener('pagehide', flush); document.removeEventListener('visibilitychange', hidden) }
   }, [flush])
   function changeWorkspace(next: boolean) {
     const dialog = frame.current

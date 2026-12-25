@@ -26,3 +26,12 @@ test('article evidence remains candidate metadata / no hidden transfer on draft 
  assert.equal(rows.length,1);assert.equal(rows[0].title,'Covert retrieval');assert.match(sourceNote(rows[0]),/未读取或核验全文/);assert.equal(sourceLink(rows[0].doi),'https://doi.org/10.1037/e520602012-354')
  await assert.rejects(findSources('',new AbortController().signal));assert.match(withAnswerPolicy('自定义原文'),/自定义原文/)
 })
+
+test('interactive experiments fork independently and deletion touches only that conversation',async()=>{
+ const {branchSurfaces,forgetSurfaces}=await load('interactiveHistory')
+ const data=new Map([['iui:old:a:1','{"phase":0.42}'],['token','untouched']])
+ const store={getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)}
+ branchSurfaces('old','fork',[['a','new']],store)
+ data.set('iui:fork:new:1','{"phase":0.8}'); assert.equal(data.get('iui:old:a:1'),'{"phase":0.42}')
+ forgetSurfaces('old',['a'],store); assert.equal(data.get('iui:old:a:1'),undefined); assert.equal(data.get('iui:fork:new:1'),'{"phase":0.8}');assert.equal(data.get('token'),'untouched')
+})

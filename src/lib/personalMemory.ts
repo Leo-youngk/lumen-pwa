@@ -55,12 +55,14 @@ export function setGrant(v: Vault, grant: Grant | null): Vault {
 }
 // Match user-chosen topical labels, not generic overlap with every sentence in
 // memory. No vector service/model, stop words, or domain-specific term lists.
-const lex = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('zh', { granularity:'word' }) : null
+let segmenter: Intl.Segmenter | null | undefined
 const tokens = (text: string) => clean(text).match(/[\p{Script=Han}]{2,}|[\p{Script=Latin}\p{N}][\p{Script=Latin}\p{N}_-]*/gu) ?? []
 export function recall(v: Vault, query: string, scope: string, model: string, now = Date.now(), budget = 1200) {
   if (!v.grant || v.grant.scope !== scope || v.grant.model !== model || !query.trim()) return undefined
   const q = clean(query).slice(0, 4096)
   const words = new Set(tokens(q))
+  if (segmenter === undefined) segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('zh', {granularity:'word'}) : null
+  const lex = segmenter
   const ranked = v.entries.filter(e => !stale(e, now)).map(e => {
     const labels = tokens(e.topic)
     const ts = [...new Set(labels.flatMap(t => lex && /^\p{Script=Han}/u.test(t) ? [t,...Array.from(lex.segment(t), w=>w.segment)] : [t]))].filter(t => t.length > 1)

@@ -233,24 +233,24 @@ test('a continuation appends new text and removes a repeated tail across deltas'
   assert.equal(answer, '章节一。' + end + '\n\n## 第二章')
 })
 
-test('transient failures retry once and a stopped request never restarts', async t => {
+test('explicit rate-limit rejections back off and a stopped request never restarts', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let calls = 0
   const controller = new AbortController()
   const task = async () => {
-    if (++calls === 1) throw Object.assign(new Error('temporary'), { code: 'upstream_interrupted' })
+    if (++calls === 1) throw Object.assign(new Error('temporary'), { code: 'rate_limit' })
     return 'finished'
   }
   const pending = retryModel(task, controller.signal)
   await settle()
-  t.mock.timers.tick(650)
+  t.mock.timers.tick(2000)
   assert.equal(await pending, 'finished')
   calls = 0
   const aborted = assert.rejects(retryModel(task, controller.signal), { name: 'AbortError' })
   await settle()
   controller.abort()
   await aborted
-  t.mock.timers.tick(650)
+  t.mock.timers.tick(2000)
   assert.equal(calls, 1)
 })
 
@@ -433,24 +433,12 @@ test('SSE overloads are retryable and correlated with the Worker request', async
   })
 })
 
-test('short overloads back off twice, while a started reply is never restarted', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const controller = new AbortController()
-  let calls = 0
-  const task = async () => {
-    if (++calls <= 2) throw Object.assign(new Error('busy'), { code: 'upstream_unavailable' })
-    return 'done'
+test('ambiguous upstream failures never automatically repost the turn', async () => {
+  for (const code of ['upstream_unavailable','transport_interrupted','upstream_timeout','upstream_interrupted']) {
+    let calls = 0
+    await assert.rejects(retryModel(() => { calls++; throw Object.assign(new Error('uncertain'),{code}) },new AbortController().signal),{code})
+    assert.equal(calls,1)
   }
-  const pending = retryModel(task, controller.signal)
-  await settle()
-  t.mock.timers.tick(650)
-  await settle()
-  t.mock.timers.tick(1300)
-  assert.equal(await pending, 'done')
-  assert.equal(calls, 3)
-  calls = 0
-  await assert.rejects(retryModel(task, controller.signal, { canRetry: () => false }), { code: 'upstream_unavailable' })
-  assert.equal(calls, 1)
 })
 
 test('native Gemini keeps the provider catalog order', async t => {
